@@ -1,0 +1,16 @@
+# 正式产物总台账 (`artifacts.yaml`)
+# 所有通过 Stage Gate 的活文档（PRD / SPEC / 架构 / 报告等）均存放在项目自然目录，
+# 并在此统一登记路径、当前版本、状态与源 Ticket/Input 溯源。
+
+artifacts: []
+# 示例条目:
+# - id: ART-001
+#   title: 用户鉴权系统 SPEC
+#   workflow: software-dev
+#   stage: 1-spec
+#   path: docs/spec/auth.md
+#   version: v1.0
+#   status: active   # draft | active | superseded
+#   ticket_id: T-261219-2005-k8m2-login-api
+#   sources: [INP-001, CMT-002]
+#   updated_at: 2026-12-19T20:30:00+08:00

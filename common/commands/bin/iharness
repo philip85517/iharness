@@ -1,0 +1,873 @@
+#!/usr/bin/env python3
+"""iHarness lightweight zero-dependency CLI (Draft v0.1).
+
+Supports P0 core operations:
+- init:         Materialize Common + Project template into target project
+- ticket new:   Create collision-free sortable Ticket with optional prev/parent linking
+- input add:    Append verbatim input with bounded JSONL sharding (50 lines / 32KB)
+- status:       Scan all local git worktrees, rebuild TSV index & Pulse dashboard
+- close:        Close ticket in-place with summary, outcome, tags, and index refresh
+- promote-diff: Inspect .iharness/ changes and classify Common vs Project promote candidates
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+SHARD_MAX_ENTRIES = 50
+SHARD_MAX_BYTES = 32 * 1024
+BASE36_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+UPSTREAM_REPO_URL = "https://github.com/philip85517/iharness.git"
+
+
+def now_iso() -> str:
+    """Return current local ISO-8601 timestamp with timezone offset."""
+    return dt.datetime.now().astimezone().replace(microsecond=0).isoformat()
+
+
+def short_hash(seed: str, length: int = 4) -> str:
+    """Generate a compact base36 collision-resistant suffix."""
+    digest = hashlib.sha256(f"{seed}:{secrets.token_hex(8)}".encode("utf-8")).digest()
+    num = int.from_bytes(digest[:6], "big")
+    chars = []
+    for _ in range(length):
+        chars.append(BASE36_ALPHABET[num % 36])
+        num //= 36
+    return "".join(chars)
+
+
+def slugify(text: str, max_len: int = 24) -> str:
+    """Create a filesystem-safe ASCII slug fallback."""
+    ascii_only = re.sub(r"[^a-zA-Z0-9]+", "-", text.lower()).strip("-")
+    if not ascii_only:
+        return "task"
+    return ascii_only[:max_len].strip("-") or "task"
+
+
+def upstream_common_root() -> Path:
+    """Locate the upstream common/ directory relative to this CLI."""
+    return Path(__file__).resolve().parents[2]
+
+
+def find_project_harness_root(start: str | Path = ".") -> Path:
+    """Find <project>/.iharness by walking up from start."""
+    cur = Path(start).resolve()
+    for candidate in [cur, *cur.parents]:
+        iharness = candidate / ".iharness"
+        if (iharness / "project").is_dir():
+            return iharness
+    raise SystemExit(f"Error: 未找到 .iharness/project 目录（起始路径: {cur}）。请先执行 iharness init。")
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    """Parse simple YAML frontmatter (scalars and inline lists) from Markdown."""
+    if not text.startswith("---\n"):
+        return {}, text
+    end_idx = text.find("\n---\n", 4)
+    if end_idx == -1:
+        return {}, text
+    raw_meta = text[4:end_idx]
+    body = text[end_idx + 5 :]
+    meta: dict[str, Any] = {}
+    for line in raw_meta.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key = key.strip()
+        val = val.strip()
+        if val in ("null", "~", ""):
+            meta[key] = None
+        elif val.lower() == "true":
+            meta[key] = True
+        elif val.lower() == "false":
+            meta[key] = False
+        elif val.startswith("[") and val.endswith("]"):
+            inner = val[1:-1].strip()
+            meta[key] = [x.strip().strip("\"'") for x in inner.split(",") if x.strip()] if inner else []
+        elif re.fullmatch(r"-?\d+", val):
+            meta[key] = int(val)
+        else:
+            meta[key] = val.strip("\"'")
+    return meta, body
+
+
+def format_frontmatter(meta: dict[str, Any]) -> str:
+    """Serialize metadata dict back to clean YAML frontmatter."""
+    lines = ["---"]
+    for key, val in meta.items():
+        if val is None:
+            lines.append(f"{key}: null")
+        elif isinstance(val, bool):
+            lines.append(f"{key}: {'true' if val else 'false'}")
+        elif isinstance(val, list):
+            joined = ", ".join(str(x) for x in val)
+            lines.append(f"{key}: [{joined}]")
+        elif isinstance(val, int):
+            lines.append(f"{key}: {val}")
+        else:
+            s = str(val)
+            if any(ch in s for ch in [":", "#", "[", "]"]) or s == "":
+                escaped = s.replace('"', '\\"')
+                lines.append(f'{key}: "{escaped}"')
+            else:
+                lines.append(f"{key}: {s}")
+    lines.append("---")
+    return "\n".join(lines) + "\n"
+
+
+def update_frontmatter_file(path: Path, updates: dict[str, Any]) -> dict[str, Any]:
+    """Read Markdown file, update frontmatter keys, write back."""
+    content = path.read_text(encoding="utf-8")
+    meta, body = parse_frontmatter(content)
+    meta.update(updates)
+    path.write_text(format_frontmatter(meta) + body, encoding="utf-8")
+    return meta
+
+
+def git_current_branch(repo_dir: Path) -> str:
+    """Return current git branch name or 'local' if not a git repo."""
+    res = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    return res.stdout.strip() if res.returncode == 0 else "local"
+
+
+def git_worktree_roots(repo_dir: Path) -> list[tuple[Path, str]]:
+    """Return list of (worktree_path, branch_name) for all local git worktrees."""
+    res = subprocess.run(
+        ["git", "-C", str(repo_dir), "worktree", "list", "--porcelain"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return [(repo_dir.resolve(), git_current_branch(repo_dir))]
+
+    worktrees: list[tuple[Path, str]] = []
+    cur_path: Path | None = None
+    cur_branch = "detached"
+    for line in res.stdout.splitlines():
+        if line.startswith("worktree "):
+            if cur_path is not None:
+                worktrees.append((cur_path, cur_branch))
+            cur_path = Path(line[9:].strip()).resolve()
+            cur_branch = "detached"
+        elif line.startswith("branch "):
+            ref = line[7:].strip()
+            cur_branch = ref.removeprefix("refs/heads/")
+    if cur_path is not None:
+        worktrees.append((cur_path, cur_branch))
+    return worktrees or [(repo_dir.resolve(), git_current_branch(repo_dir))]
+
+
+def resolve_ticket_dir(tickets_root: Path, ticket_query: str) -> Path:
+    """Resolve a ticket directory by exact ID or unique prefix."""
+    exact = tickets_root / ticket_query
+    if exact.is_dir():
+        return exact
+    matches = [
+        p for p in sorted(tickets_root.iterdir())
+        if p.is_dir() and p.name != "_inbox" and p.name.startswith(ticket_query)
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise SystemExit(f"Error: 未找到匹配 '{ticket_query}' 的 Ticket。")
+    names = ", ".join(m.name for m in matches)
+    raise SystemExit(f"Error: 前缀 '{ticket_query}' 匹配多个 Ticket: {names}")
+
+
+def extract_pulse_summary(body: str) -> dict[str, str]:
+    """Extract Goal, Progress, Gap, Updated from ## Current Pulse section."""
+    info = {"updated": "", "goal": "", "progress": "", "gap": "", "needs_human": "无"}
+    if "## Current Pulse" not in body:
+        return info
+    pulse_part = body.split("## Current Pulse", 1)[1]
+    if "\n## " in pulse_part:
+        pulse_part = pulse_part.split("\n## ", 1)[0]
+    for raw_line in pulse_part.splitlines():
+        line = raw_line.strip()
+        if line.startswith("- **Updated**:"):
+            info["updated"] = line.split(":", 1)[1].strip()
+        elif line.startswith("- **Goal**:"):
+            info["goal"] = line.split(":", 1)[1].strip()
+        elif line.startswith("- 未闭合 Gap:"):
+            info["gap"] = line.split(":", 1)[1].strip()
+        elif line.startswith("- 需人工决策:"):
+            info["needs_human"] = line.split(":", 1)[1].strip()
+        elif line.startswith("- ") and not line.startswith("- **") and not info["progress"]:
+            if not any(line.startswith(p) for p in ("- 对齐度:", "- 未闭合 Gap:", "- 需人工决策:")):
+                info["progress"] = line[2:].strip()
+    return info
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    """Materialize Common + Project template into target project directory."""
+    target_root = Path(args.target).resolve()
+    target_root.mkdir(parents=True, exist_ok=True)
+    iharness_dir = target_root / ".iharness"
+    if iharness_dir.exists() and not args.force:
+        raise SystemExit(f"Error: {iharness_dir} 已存在，如需覆盖初始化请加 --force。")
+
+    src_common = upstream_common_root()
+    src_template = src_common / "library" / "project-template"
+    if not src_template.is_dir():
+        raise SystemExit(f"Error: 未找到项目模板 {src_template}")
+
+    if iharness_dir.exists() and args.force:
+        shutil.rmtree(iharness_dir)
+
+    shutil.copytree(src_common, iharness_dir / "common", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copytree(src_template, iharness_dir / "project", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+    # Configure .gitignore inside .iharness
+    snippet = iharness_dir / "project" / ".gitignore.snippet"
+    if snippet.exists():
+        (iharness_dir / ".gitignore").write_text(snippet.read_text(encoding="utf-8"), encoding="utf-8")
+        snippet.unlink()
+
+    # Instantiate chosen workflow preset
+    preset_id = args.preset
+    preset_src = src_common / "library" / "workflow-presets" / f"{preset_id}.md"
+    if not preset_src.is_file():
+        available = [p.stem for p in (src_common / "library" / "workflow-presets").glob("*.md")]
+        raise SystemExit(f"Error: 未知 preset '{preset_id}'，可选: {', '.join(sorted(available))}")
+
+    active_dir = iharness_dir / "project" / "workflow" / "active"
+    active_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(preset_src, active_dir / f"{preset_id}.md")
+
+    # Update router.md and project.md
+    router_path = iharness_dir / "project" / "workflow" / "router.md"
+    update_frontmatter_file(router_path, {"default_workflow": preset_id})
+
+    repo_res = subprocess.run(
+        ["git", "-C", str(src_common.parent), "remote", "get-url", "origin"],
+        capture_output=True,
+        text=True,
+    )
+    upstream_repo = repo_res.stdout.strip() if repo_res.returncode == 0 and repo_res.stdout.strip() else UPSTREAM_REPO_URL
+
+    project_name = args.name or target_root.name
+    goal = args.goal or "<待补充核心项目目标>"
+    project_md = iharness_dir / "project" / "context" / "project.md"
+    update_frontmatter_file(
+        project_md,
+        {
+            "project_name": project_name,
+            "goal": goal,
+            "default_workflow": preset_id,
+            "upstream_repo": upstream_repo,
+            "upstream_common_dir": str(src_common),
+            "created_at": now_iso(),
+        },
+    )
+
+    print(f"[OK] 已部署 iHarness 至: {iharness_dir}")
+    print(f"     项目名称: {project_name} | 默认工作流: {preset_id}")
+    targets = parse_targets(getattr(args, "targets", "antigravity,codex"))
+    if targets:
+        register_targets(target_root, targets, codex_global=getattr(args, "codex_global", False))
+    refresh_status(target_root)
+
+
+def cmd_ticket_new(args: argparse.Namespace) -> None:
+    """Create a new Ticket directory with sortable collision-free ID."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    project_root = iharness_dir.parent
+    tickets_root = iharness_dir / "project" / "workspace" / "tickets"
+    tickets_root.mkdir(parents=True, exist_ok=True)
+
+    ts_tag = dt.datetime.now().strftime("%y%m%d-%H%M")
+    tid = f"T-{ts_tag}-{short_hash(args.title)}-{slugify(args.title)}"
+    tdir = tickets_root / tid
+    tdir.mkdir(parents=True, exist_ok=False)
+    for sub in ("inputs", "drafts", "trace"):
+        (tdir / sub).mkdir()
+
+    workflow = args.workflow
+    if not workflow:
+        router_meta, _ = parse_frontmatter((iharness_dir / "project" / "workflow" / "router.md").read_text("utf-8"))
+        workflow = str(router_meta.get("default_workflow") or "software-dev")
+
+    tags = [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else []
+    branch = git_current_branch(project_root)
+    created = now_iso()
+    goal = args.goal or args.title
+
+    prev_id = None
+    if args.prev:
+        prev_dir = resolve_ticket_dir(tickets_root, args.prev)
+        prev_id = prev_dir.name
+        update_frontmatter_file(prev_dir / "ticket.md", {"next_id": tid})
+
+    parent_id = None
+    if args.parent:
+        parent_dir = resolve_ticket_dir(tickets_root, args.parent)
+        parent_id = parent_dir.name
+
+    meta = {
+        "id": tid,
+        "title": args.title,
+        "status": "in_progress",
+        "workflow": workflow,
+        "stage": "1-init",
+        "worktree": branch,
+        "tags": tags,
+        "prev_id": prev_id,
+        "next_id": None,
+        "parent_id": parent_id,
+        "blocked_by": [],
+        "artifacts": [],
+        "sources": [],
+        "created_at": created,
+        "updated_at": created,
+        "closed_at": None,
+        "turns": 0,
+        "retries": 0,
+        "human_interventions": 0,
+        "outcome": "pending",
+    }
+
+    body = f"""
+# {args.title}
+
+## Current Pulse
+- **Updated**: {created} (Turn 0)
+- **Goal**: {goal}
+- **Stage**: {workflow} · Stage 1 (初始化)
+- **Progress**:
+  - 已创建任务 Ticket 并绑定工作流 `{workflow}`
+- **Gap & Drift**:
+  - 对齐度: 正常
+  - 未闭合 Gap: 尚未开始执行 Stage 1 交付
+  - 需人工决策: 无
+- **Next**: 确认或补充原始需求输入后进入 Stage 1
+
+## Closing Summary
+*(任务关闭时自动写入高密度结论与经验沉淀)*
+"""
+    (tdir / "ticket.md").write_text(format_frontmatter(meta) + body, encoding="utf-8")
+    print(f"[OK] 已创建 Ticket: {tid}")
+    if prev_id:
+        print(f"     已串联前置 Ticket: {prev_id} -> {tid}")
+    refresh_status(project_root)
+
+
+def _count_shard_entries(shard_path: Path) -> int:
+    if not shard_path.exists():
+        return 0
+    return sum(1 for line in shard_path.read_text("utf-8").splitlines() if line.strip() and '"_meta"' not in line)
+
+
+def cmd_input_add(args: argparse.Namespace) -> None:
+    """Append raw user input or comment with bounded JSONL sharding."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    tickets_root = iharness_dir / "project" / "workspace" / "tickets"
+    tdir = resolve_ticket_dir(tickets_root, args.ticket_id)
+    inputs_dir = tdir / "inputs"
+    inputs_dir.mkdir(exist_ok=True)
+
+    shards = sorted(inputs_dir.glob("inputs-*.jsonl"))
+    total_existing = sum(_count_shard_entries(s) for s in shards)
+    if not shards:
+        current_shard = inputs_dir / "inputs-001.jsonl"
+        current_shard.write_text(
+            json.dumps({"_meta": True, "shard": 1, "prev_shard": None, "created_at": now_iso()}, ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
+    else:
+        current_shard = shards[-1]
+        if _count_shard_entries(current_shard) >= SHARD_MAX_ENTRIES or current_shard.stat().st_size >= SHARD_MAX_BYTES:
+            next_num = len(shards) + 1
+            next_shard = inputs_dir / f"inputs-{next_num:03d}.jsonl"
+            next_shard.write_text(
+                json.dumps(
+                    {"_meta": True, "shard": next_num, "prev_shard": current_shard.name, "created_at": now_iso()},
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            current_shard = next_shard
+
+    seq = total_existing + 1
+    prefix = "CMT" if args.source == "review" else "INP"
+    entry_id = f"{prefix}-{seq:03d}"
+    record = {
+        "id": entry_id,
+        "ts": now_iso(),
+        "source": args.source,
+        "author": args.author,
+        "text": args.text,
+    }
+    with current_shard.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    ticket_md = tdir / "ticket.md"
+    meta, _ = parse_frontmatter(ticket_md.read_text("utf-8"))
+    sources = list(meta.get("sources") or [])
+    sources.append(entry_id)
+    update_frontmatter_file(ticket_md, {"sources": sources, "updated_at": now_iso()})
+    print(f"[OK] 已追加原文 {entry_id} -> {tdir.name}/inputs/{current_shard.name}")
+
+
+def refresh_status(project_root: Path, as_json: bool = False) -> None:
+    """Scan all local git worktrees, aggregate Pulse cards, rebuild TSV index & Dashboard."""
+    iharness_dir = find_project_harness_root(project_root)
+    base_root = iharness_dir.parent
+    runtime_dir = iharness_dir / "project" / "workspace" / "runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+
+    worktrees = git_worktree_roots(base_root)
+    collected: dict[str, dict[str, Any]] = {}
+
+    for wt_path, wt_branch in worktrees:
+        wt_tickets = wt_path / ".iharness" / "project" / "workspace" / "tickets"
+        if not wt_tickets.is_dir():
+            continue
+        for tdir in sorted(wt_tickets.iterdir()):
+            if not tdir.is_dir() or tdir.name == "_inbox":
+                continue
+            tfile = tdir / "ticket.md"
+            if not tfile.is_file():
+                continue
+            meta, body = parse_frontmatter(tfile.read_text("utf-8"))
+            pulse = extract_pulse_summary(body)
+            tid = str(meta.get("id") or tdir.name)
+            updated = str(meta.get("updated_at") or pulse["updated"] or "")
+            rel_path = f".iharness/project/workspace/tickets/{tdir.name}/ticket.md"
+            record = {
+                "id": tid,
+                "title": str(meta.get("title") or tid),
+                "status": str(meta.get("status") or "open"),
+                "workflow": str(meta.get("workflow") or "-"),
+                "stage": str(meta.get("stage") or "-"),
+                "worktree": wt_branch,
+                "wt_path": str(wt_path),
+                "tags": meta.get("tags") or [],
+                "updated_at": updated,
+                "outcome": str(meta.get("outcome") or "pending"),
+                "goal": pulse["goal"],
+                "progress": pulse["progress"],
+                "gap": pulse["gap"],
+                "needs_human": pulse["needs_human"],
+                "path": rel_path,
+            }
+            prev = collected.get(tid)
+            if prev is None or record["updated_at"] >= prev["updated_at"]:
+                collected[tid] = record
+
+    items = sorted(collected.values(), key=lambda r: r["id"], reverse=True)
+
+    # 1. Write runtime/tickets.index.tsv
+    tsv_lines = ["id\tstatus\tworkflow\tupdated_at\ttags\ttitle\tpath"]
+    for r in items:
+        tags_str = ",".join(r["tags"])
+        tsv_lines.append(
+            f"{r['id']}\t{r['status']}\t{r['workflow']}\t{r['updated_at']}\t{tags_str}\t{r['title']}\t{r['path']}"
+        )
+    (runtime_dir / "tickets.index.tsv").write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
+
+    # 2. Write runtime/worktrees.md
+    wt_lines = ["# 活跃 Worktree 列表", "", f"*Updated: {now_iso()}*", "", "| 分支 | 路径 |", "| :--- | :--- |"]
+    for wt_path, wt_branch in worktrees:
+        wt_lines.append(f"| `{wt_branch}` | `{wt_path}` |")
+    (runtime_dir / "worktrees.md").write_text("\n".join(wt_lines) + "\n", encoding="utf-8")
+
+    # 3. Write runtime/dashboard.md
+    attention = [
+        r for r in items
+        if r["status"] not in ("closed", "dropped")
+        and (r["status"] == "blocked" or (r["needs_human"] and r["needs_human"] != "无"))
+    ]
+    active = [r for r in items if r["status"] not in ("closed", "dropped") and r not in attention]
+    closed = [r for r in items if r["status"] in ("closed", "dropped")][:10]
+
+    dash = [
+        "# iHarness 全局态势驾驶舱 (`dashboard.md`)",
+        "",
+        f"> **自动聚合时间**：{now_iso()} ｜ **活跃 Worktree 数**：{len(worktrees)} ｜ **活跃任务**：{len(attention) + len(active)} ｜ **已关闭**：{len(closed)}",
+        "",
+        "## 🚨 需人工介入 / 阻塞任务",
+    ]
+    if not attention:
+        dash.append("- 暂无阻塞或需人工拍板的任务。")
+    else:
+        for r in attention:
+            dash.append(f"- **`{r['id']}`** ({r['worktree']} · {r['stage']}) | Goal: {r['goal']} | 需决策: **{r['needs_human']}** | Gap: {r['gap']}")
+
+    dash.extend(["", "## 🔄 进行中任务（Goal / Progress / Gap）", ""])
+    if not active:
+        dash.append("- 暂无进行中任务。")
+    else:
+        dash.append("| Ticket ID | Worktree | Workflow · Stage | 目标锚点 (Goal) | 最近进展 (Progress) | Gap 自检 |")
+        dash.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
+        for r in active:
+            dash.append(f"| `{r['id']}` | `{r['worktree']}` | {r['workflow']} · {r['stage']} | {r['goal']} | {r['progress']} | {r['gap']} |")
+
+    dash.extend(["", "## ✅ 最近已关闭任务", ""])
+    if not closed:
+        dash.append("- 暂无已关闭任务。")
+    else:
+        for r in closed:
+            dash.append(f"- **`{r['id']}`** [{r['outcome']}] — {r['title']} (`{r['workflow']}`)")
+
+    (runtime_dir / "dashboard.md").write_text("\n".join(dash) + "\n", encoding="utf-8")
+
+    if as_json:
+        print(json.dumps({"worktrees": len(worktrees), "tickets": items}, ensure_ascii=False, indent=2))
+    else:
+        print(f"[STATUS] 扫描 {len(worktrees)} 个 Worktree，共 {len(items)} 个 Ticket（关注 {len(attention)} / 进行中 {len(active)} / 已关 {len(closed)}）")
+        print(f"         已刷新: {runtime_dir / 'dashboard.md'}")
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    refresh_status(Path(args.project_root).resolve(), as_json=args.json)
+
+
+def cmd_close(args: argparse.Namespace) -> None:
+    """Close a ticket in-place with closing summary, tags, and status update."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    project_root = iharness_dir.parent
+    tickets_root = iharness_dir / "project" / "workspace" / "tickets"
+    tdir = resolve_ticket_dir(tickets_root, args.ticket_id)
+    ticket_md = tdir / "ticket.md"
+
+    content = ticket_md.read_text("utf-8")
+    meta, body = parse_frontmatter(content)
+
+    tags = list(meta.get("tags") or [])
+    if args.tags:
+        for t in args.tags.split(","):
+            t = t.strip()
+            if t and t not in tags:
+                tags.append(t)
+
+    closed_ts = now_iso()
+    meta.update(
+        {
+            "status": "dropped" if args.outcome == "dropped" else "closed",
+            "outcome": args.outcome,
+            "tags": tags,
+            "closed_at": closed_ts,
+            "updated_at": closed_ts,
+        }
+    )
+
+    marker = "## Closing Summary"
+    summary_block = f"## Closing Summary\n- **Closed At**: {closed_ts} (`{args.outcome}`)\n- **Summary**: {args.summary}\n"
+    if marker in body:
+        before = body.split(marker, 1)[0]
+        body = before + summary_block
+    else:
+        body = body.rstrip() + "\n\n" + summary_block
+
+    ticket_md.write_text(format_frontmatter(meta) + body, encoding="utf-8")
+    print(f"[OK] 已关闭 Ticket: {tdir.name} (outcome={args.outcome})")
+    refresh_status(project_root)
+
+
+ALL_TARGETS = ("antigravity", "codex", "claude", "cursor")
+
+
+def parse_targets(raw: str | None) -> list[str]:
+    """Parse target app list for slash command / skill registration."""
+    if not raw:
+        return ["antigravity", "codex"]
+    cleaned = raw.strip().lower()
+    if cleaned in ("none", "off", "false"):
+        return []
+    if cleaned == "all":
+        return list(ALL_TARGETS)
+    items = [t.strip().lower() for t in cleaned.split(",") if t.strip()]
+    unknown = [t for t in items if t not in ALL_TARGETS]
+    if unknown:
+        raise SystemExit(f"Error: 未知目标端 {', '.join(unknown)}，可选: {', '.join(ALL_TARGETS)} / all / none")
+    return list(dict.fromkeys(items))
+
+
+def _upsert_fenced_block(path: Path, marker: str, content: str) -> None:
+    """Insert or replace a fenced iHarness section without clobbering user text."""
+    start_tag = f"<!-- {marker}:start -->"
+    end_tag = f"<!-- {marker}:end -->"
+    block = f"{start_tag}\n{content.strip()}\n{end_tag}\n"
+    if not path.exists():
+        path.write_text(block, encoding="utf-8")
+        return
+    existing = path.read_text(encoding="utf-8")
+    pattern = re.compile(rf"{re.escape(start_tag)}.*?{re.escape(end_tag)}\n?", re.DOTALL)
+    if pattern.search(existing):
+        updated = pattern.sub(block, existing, count=1)
+    else:
+        sep = "" if (not existing or existing.endswith("\n\n")) else ("\n" if existing.endswith("\n") else "\n\n")
+        updated = existing + sep + block
+    path.write_text(updated, encoding="utf-8")
+
+
+def _link_skill_dirs(skills_src: Path, target_dir: Path) -> list[str]:
+    """Create relative symlinks (with copy fallback) for each iharness-* skill."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    linked: list[str] = []
+    for skill_dir in sorted(skills_src.iterdir()):
+        if not skill_dir.is_dir() or not (skill_dir / "SKILL.md").is_file():
+            continue
+        dest = target_dir / skill_dir.name
+        rel_src = Path(os.path.relpath(skill_dir, start=target_dir))
+        if dest.is_symlink() or dest.exists():
+            if dest.is_symlink():
+                dest.unlink()
+            else:
+                shutil.rmtree(dest)
+        try:
+            dest.symlink_to(rel_src)
+        except OSError:
+            shutil.copytree(skill_dir, dest)
+        linked.append(skill_dir.name)
+    return linked
+
+
+def _strip_frontmatter(text: str) -> str:
+    _, body = parse_frontmatter(text)
+    return body.lstrip()
+
+
+def _register_antigravity(project_root: Path, skills_src: Path) -> None:
+    """Register zero-copy .agents/skills.json and always-on rule pointer."""
+    agents_dir = project_root / ".agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    skills_json = agents_dir / "skills.json"
+    rel_skills = os.path.relpath(skills_src, start=project_root).replace(os.sep, "/")
+
+    data: dict[str, Any] = {}
+    if skills_json.is_file():
+        try:
+            data = json.loads(skills_json.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"Error: 现有 {skills_json} JSON 解析失败: {exc}") from exc
+    entries = list(data.get("entries") or [])
+    if not any(isinstance(e, dict) and e.get("path") == rel_skills for e in entries):
+        entries.append({"path": rel_skills})
+    data["entries"] = entries
+    skills_json.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    rules_dir = agents_dir / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    (rules_dir / "iharness.md").write_text(
+        "---\ntrigger: always_on\n---\n\n"
+        "# iHarness Project Rules\n\n"
+        "开始任何任务前，请先阅读并遵循以下工程底座：\n"
+        "- 通用准则：`.iharness/common/constitution/AGENTS.md`\n"
+        "- 项目概览：`.iharness/project/context/project.md`\n"
+        "- 工作流路由：`.iharness/project/workflow/router.md`\n"
+        "- 活跃状态：`iharness status`（`.iharness/project/workspace/runtime/dashboard.md`）\n",
+        encoding="utf-8",
+    )
+
+
+def _register_codex(project_root: Path, skills_src: Path, codex_global: bool = False) -> None:
+    """Register AGENTS.md bridge, .agents/skills/ links, and optional ~/.codex/prompts."""
+    agents_md = project_root / "AGENTS.md"
+    _upsert_fenced_block(
+        agents_md,
+        "iharness",
+        "# iHarness Engineering Context\n\n"
+        "本项目已接入 iHarness。执行任务前先读取：\n"
+        "- `.iharness/common/constitution/AGENTS.md`（通用行为、防走偏与 Pulse 汇报规范）\n"
+        "- `.iharness/project/context/project.md`（项目目标、范围与约束）\n"
+        "- `.iharness/project/workflow/router.md`（工作流路由与阶段门禁）\n"
+        "- 可用斜杠命令 Skills 位于 `.agents/skills/iharness-*`（`/iharness-init`、`/iharness-status`、`/iharness-ticket`、`/iharness-workflow`、`/iharness-review`、`/iharness-close`、`/iharness-promote`）。",
+    )
+    _link_skill_dirs(skills_src, project_root / ".agents" / "skills")
+    if codex_global:
+        prompts_dir = Path.home() / ".codex" / "prompts"
+        prompts_dir.mkdir(parents=True, exist_ok=True)
+        for skill_dir in sorted(skills_src.iterdir()):
+            skill_md = skill_dir / "SKILL.md"
+            if skill_dir.is_dir() and skill_md.is_file():
+                body = _strip_frontmatter(skill_md.read_text(encoding="utf-8"))
+                (prompts_dir / f"{skill_dir.name}.md").write_text(
+                    body + "\n\n用户输入参数：$ARGUMENTS\n",
+                    encoding="utf-8",
+                )
+
+
+def _register_claude(project_root: Path, skills_src: Path) -> None:
+    """Register .claude/skills/ symlinks and CLAUDE.md bridge."""
+    _link_skill_dirs(skills_src, project_root / ".claude" / "skills")
+    _upsert_fenced_block(
+        project_root / "CLAUDE.md",
+        "iharness",
+        "# iHarness Context\n\n"
+        "本项目由 iHarness 管理。执行任务前先阅读 `.iharness/common/constitution/AGENTS.md`、`.iharness/project/context/project.md` 与 `.iharness/project/workflow/router.md`。\n"
+        "已注册斜杠命令：`/iharness-init`、`/iharness-ticket`、`/iharness-workflow`、`/iharness-status`、`/iharness-review`、`/iharness-close`、`/iharness-promote`。",
+    )
+
+
+def _register_cursor(project_root: Path, skills_src: Path) -> None:
+    """Register .cursor/commands/ markdown commands and .cursor/rules/iharness.mdc."""
+    cmd_dir = project_root / ".cursor" / "commands"
+    cmd_dir.mkdir(parents=True, exist_ok=True)
+    for skill_dir in sorted(skills_src.iterdir()):
+        skill_md = skill_dir / "SKILL.md"
+        if skill_dir.is_dir() and skill_md.is_file():
+            body = _strip_frontmatter(skill_md.read_text(encoding="utf-8"))
+            (cmd_dir / f"{skill_dir.name}.md").write_text(body, encoding="utf-8")
+
+    rules_dir = project_root / ".cursor" / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    (rules_dir / "iharness.mdc").write_text(
+        "---\n"
+        "description: iHarness project constitution, workflow router, and anti-drift Pulse rules\n"
+        "alwaysApply: true\n"
+        "---\n\n"
+        "遵循 `.iharness/common/constitution/AGENTS.md`、`.iharness/project/context/project.md` 与 `.iharness/project/workflow/router.md`。\n",
+        encoding="utf-8",
+    )
+
+
+def register_targets(project_root: Path, targets: list[str], codex_global: bool = False) -> None:
+    """Dispatch registration adapters for each requested app."""
+    iharness_dir = find_project_harness_root(project_root)
+    skills_src = iharness_dir / "common" / "commands" / "skills"
+    if not skills_src.is_dir():
+        raise SystemExit(f"Error: 未找到命令 Skill 目录 {skills_src}")
+
+    handlers = {
+        "antigravity": lambda: _register_antigravity(project_root, skills_src),
+        "codex": lambda: _register_codex(project_root, skills_src, codex_global=codex_global),
+        "claude": lambda: _register_claude(project_root, skills_src),
+        "cursor": lambda: _register_cursor(project_root, skills_src),
+    }
+    for t in targets:
+        handlers[t]()
+    print(f"[OK] 已向聊天命令端注册 iHarness Skills ({', '.join(targets)})")
+
+
+def cmd_register(args: argparse.Namespace) -> None:
+    """Register iHarness slash commands / skills into target coding apps."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    targets = parse_targets(args.targets)
+    if not targets:
+        print("[SKIP] targets=none，未执行注册。")
+        return
+    register_targets(iharness_dir.parent, targets, codex_global=args.codex_global)
+
+
+def cmd_promote_diff(args: argparse.Namespace) -> None:
+    """Inspect .iharness/ git changes and classify Common vs Project promote candidates."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    project_root = iharness_dir.parent
+
+    res = subprocess.run(
+        ["git", "-C", str(project_root), "status", "--porcelain", "-uall", "--", ".iharness/"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        raise SystemExit("Error: 当前目录不是 Git 仓库，无法执行 git diff 检查。")
+
+    changed = [line[3:].strip() for line in res.stdout.splitlines() if line.strip()]
+    common_files = [f for f in changed if f.startswith(".iharness/common/")]
+    reusable_proj = [
+        f for f in changed
+        if f.startswith(".iharness/project/workflow/") or f.startswith(".iharness/project/local-skills/")
+    ]
+    instance_files = [f for f in changed if f not in common_files and f not in reusable_proj]
+
+    print(f"[PROMOTE-DIFF] 检测到 .iharness/ 未提交变更共 {len(changed)} 个文件:")
+    print(f"  1) Common 仓候选 (建议确认后 Promote 至全局 Common): {len(common_files)}")
+    for f in common_files:
+        print(f"     - {f}")
+    print(f"  2) Project 模板/Preset 候选 (可考虑抽象进通用 Preset): {len(reusable_proj)}")
+    for f in reusable_proj:
+        print(f"     - {f}")
+    print(f"  3) 当前项目实例/任务运行文件 (留在本项目): {len(instance_files)}")
+    for f in instance_files:
+        print(f"     - {f}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="iharness", description="iHarness P0 CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Deploy iHarness into target project")
+    p_init.add_argument("target", help="Target project directory")
+    p_init.add_argument("--name", help="Project name")
+    p_init.add_argument("--goal", help="Initial project goal")
+    p_init.add_argument("--preset", default="software-dev", help="Default workflow preset ID")
+    p_init.add_argument("--targets", default="antigravity,codex", help="Target apps: antigravity,codex,claude,cursor | all | none")
+    p_init.add_argument("--codex-global", action="store_true", help="Also export commands to ~/.codex/prompts/")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing .iharness/")
+    p_init.set_defaults(func=cmd_init)
+
+    p_reg = sub.add_parser("register", help="Register iHarness slash commands into coding apps")
+    p_reg.add_argument("--project-root", default=".", help="Project root")
+    p_reg.add_argument("--targets", default="antigravity,codex", help="Target apps: antigravity,codex,claude,cursor | all")
+    p_reg.add_argument("--codex-global", action="store_true", help="Also export commands to ~/.codex/prompts/")
+    p_reg.set_defaults(func=cmd_register)
+
+    p_ticket = sub.add_parser("ticket", help="Manage tickets")
+    t_sub = p_ticket.add_subparsers(dest="ticket_cmd", required=True)
+    p_tnew = t_sub.add_parser("new", help="Create a new ticket")
+    p_tnew.add_argument("title", help="Ticket title")
+    p_tnew.add_argument("--project-root", default=".", help="Project root")
+    p_tnew.add_argument("--workflow", help="Workflow preset ID")
+    p_tnew.add_argument("--goal", help="One-line goal anchor")
+    p_tnew.add_argument("--tags", help="Comma-separated tags")
+    p_tnew.add_argument("--prev", help="Previous ticket ID or prefix to link")
+    p_tnew.add_argument("--parent", help="Parent ticket ID or prefix")
+    p_tnew.set_defaults(func=cmd_ticket_new)
+
+    p_inp = sub.add_parser("input", help="Manage raw user inputs")
+    i_sub = p_inp.add_subparsers(dest="input_cmd", required=True)
+    p_iadd = i_sub.add_parser("add", help="Append verbatim user input")
+    p_iadd.add_argument("ticket_id", help="Ticket ID or unique prefix")
+    p_iadd.add_argument("--text", required=True, help="Verbatim input text")
+    p_iadd.add_argument("--source", default="chat", choices=["chat", "gdoc", "review"], help="Input source")
+    p_iadd.add_argument("--author", default="user", help="Author")
+    p_iadd.add_argument("--project-root", default=".", help="Project root")
+    p_iadd.set_defaults(func=cmd_input_add)
+
+    p_status = sub.add_parser("status", help="Scan worktrees and rebuild index/dashboard")
+    p_status.add_argument("--project-root", default=".", help="Project root")
+    p_status.add_argument("--json", action="store_true", help="Output JSON")
+    p_status.set_defaults(func=cmd_status)
+
+    p_close = sub.add_parser("close", help="Close ticket in-place")
+    p_close.add_argument("ticket_id", help="Ticket ID or unique prefix")
+    p_close.add_argument("--summary", required=True, help="Concise closing summary")
+    p_close.add_argument("--tags", help="Additional comma-separated tags")
+    p_close.add_argument("--outcome", default="completed", choices=["completed", "dropped", "superseded"])
+    p_close.add_argument("--project-root", default=".", help="Project root")
+    p_close.set_defaults(func=cmd_close)
+
+    p_prom = sub.add_parser("promote-diff", help="Inspect .iharness/ diff for Common/Project promotion")
+    p_prom.add_argument("--project-root", default=".", help="Project root")
+    p_prom.set_defaults(func=cmd_promote_diff)
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
