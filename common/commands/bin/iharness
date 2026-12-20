@@ -278,7 +278,7 @@ def cmd_init(args: argparse.Namespace) -> None:
 
     print(f"[OK] 已部署 iHarness 至: {iharness_dir}")
     print(f"     项目名称: {project_name} | 默认工作流: {preset_id}")
-    targets = parse_targets(getattr(args, "targets", "antigravity,codex"))
+    targets = parse_targets(getattr(args, "targets", "antigravity,codex,deepseek"))
     if targets:
         register_targets(target_root, targets, codex_global=getattr(args, "codex_global", False))
     refresh_status(target_root)
@@ -582,13 +582,13 @@ def cmd_close(args: argparse.Namespace) -> None:
     refresh_status(project_root)
 
 
-ALL_TARGETS = ("antigravity", "codex", "claude", "cursor")
+ALL_TARGETS = ("antigravity", "codex", "deepseek", "claude", "cursor")
 
 
 def parse_targets(raw: str | None) -> list[str]:
     """Parse target app list for slash command / skill registration."""
     if not raw:
-        return ["antigravity", "codex"]
+        return ["antigravity", "codex", "deepseek"]
     cleaned = raw.strip().lower()
     if cleaned in ("none", "off", "false"):
         return []
@@ -679,8 +679,8 @@ def _register_antigravity(project_root: Path, skills_src: Path) -> None:
     )
 
 
-def _register_codex(project_root: Path, skills_src: Path, codex_global: bool = False) -> None:
-    """Register AGENTS.md bridge, .agents/skills/ links, and optional ~/.codex/prompts."""
+def _register_agentskills_standard(project_root: Path, skills_src: Path) -> None:
+    """Register open AGENTS.md + .agents/skills/ (shared by Codex, DeepSeek Harness, etc.)."""
     agents_md = project_root / "AGENTS.md"
     _upsert_fenced_block(
         agents_md,
@@ -693,6 +693,11 @@ def _register_codex(project_root: Path, skills_src: Path, codex_global: bool = F
         "- 可用斜杠命令 Skills 位于 `.agents/skills/iharness-*`（`/iharness-init`、`/iharness-status`、`/iharness-ticket`、`/iharness-workflow`、`/iharness-review`、`/iharness-close`、`/iharness-promote`）。",
     )
     _link_skill_dirs(skills_src, project_root / ".agents" / "skills")
+
+
+def _register_codex(project_root: Path, skills_src: Path, codex_global: bool = False) -> None:
+    """Register AGENTS.md + .agents/skills/ links and optional ~/.codex/prompts."""
+    _register_agentskills_standard(project_root, skills_src)
     if codex_global:
         prompts_dir = Path.home() / ".codex" / "prompts"
         prompts_dir.mkdir(parents=True, exist_ok=True)
@@ -704,6 +709,11 @@ def _register_codex(project_root: Path, skills_src: Path, codex_global: bool = F
                     body + "\n\n用户输入参数：$ARGUMENTS\n",
                     encoding="utf-8",
                 )
+
+
+def _register_deepseek(project_root: Path, skills_src: Path) -> None:
+    """Register AGENTS.md + .agents/skills/ links for DeepSeek Harness (dsh)."""
+    _register_agentskills_standard(project_root, skills_src)
 
 
 def _register_claude(project_root: Path, skills_src: Path) -> None:
@@ -750,6 +760,7 @@ def register_targets(project_root: Path, targets: list[str], codex_global: bool 
     handlers = {
         "antigravity": lambda: _register_antigravity(project_root, skills_src),
         "codex": lambda: _register_codex(project_root, skills_src, codex_global=codex_global),
+        "deepseek": lambda: _register_deepseek(project_root, skills_src),
         "claude": lambda: _register_claude(project_root, skills_src),
         "cursor": lambda: _register_cursor(project_root, skills_src),
     }
@@ -810,14 +821,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--name", help="Project name")
     p_init.add_argument("--goal", help="Initial project goal")
     p_init.add_argument("--preset", default="software-dev", help="Default workflow preset ID")
-    p_init.add_argument("--targets", default="antigravity,codex", help="Target apps: antigravity,codex,claude,cursor | all | none")
+    p_init.add_argument("--targets", default="antigravity,codex,deepseek", help="Target apps: antigravity,codex,deepseek,claude,cursor | all | none")
     p_init.add_argument("--codex-global", action="store_true", help="Also export commands to ~/.codex/prompts/")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing .iharness/")
     p_init.set_defaults(func=cmd_init)
 
     p_reg = sub.add_parser("register", help="Register iHarness slash commands into coding apps")
     p_reg.add_argument("--project-root", default=".", help="Project root")
-    p_reg.add_argument("--targets", default="antigravity,codex", help="Target apps: antigravity,codex,claude,cursor | all")
+    p_reg.add_argument("--targets", default="antigravity,codex,deepseek", help="Target apps: antigravity,codex,deepseek,claude,cursor | all")
     p_reg.add_argument("--codex-global", action="store_true", help="Also export commands to ~/.codex/prompts/")
     p_reg.set_defaults(func=cmd_register)
 

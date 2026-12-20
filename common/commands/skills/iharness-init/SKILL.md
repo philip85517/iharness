@@ -12,14 +12,14 @@ description: Initialize iHarness in the current or target project, deploy Common
    - 若项目尚未初始化，则使用全局主库 `/Users/zhoulin/Documents/iharness/common/commands/bin/iharness`。
    - 详细引导规程见 `/Users/zhoulin/Documents/iharness/common/commands/init.md`。
 2. **交互式采集项目信息**（如用户未在消息中提供）：
-   - 项目名称、一句话核心目标（Goal）、主要任务类型（`software-dev` / `data-analysis` / `strategy-research`）、以及需要注册聊天命令的终端环境（默认 `antigravity,codex`，可选 `claude,cursor` 或 `all`）。
+   - 项目名称、一句话核心目标（Goal）、主要任务类型（`software-dev` / `data-analysis` / `strategy-research`）、以及需要注册聊天命令的终端环境（默认 `antigravity,codex,deepseek`，可选 `claude,cursor` 或 `all`）。
 3. **执行初始化与命令注册**：
    ```bash
    /Users/zhoulin/Documents/iharness/common/commands/bin/iharness init <project-root> \
      --name "<ProjectName>" \
      --goal "<Goal>" \
      --preset "<PresetID>" \
-     --targets "<antigravity,codex,...>"
+     --targets "<antigravity,codex,deepseek,...>"
    ```
 4. **引导完善 Project Context 并就绪验证**：
    - 引导用户补充 `.iharness/project/context/project.md` 中的范围边界、成功标准与 `glossary-and-constraints.md`；

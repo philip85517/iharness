@@ -1,0 +1,14 @@
+{
+  "name": "iharness",
+  "displayName": "iHarness",
+  "version": "0.1.0",
+  "description": "Self-evolving, observable, controllable AI engineering harness with multi-workflow routing, anti-drift Pulse checks, and cross-app slash commands.",
+  "author": {
+    "name": "philip85517"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/philip85517/iharness.git"
+  },
+  "homepage": "https://github.com/philip85517/iharness"
+}

@@ -11,4 +11,4 @@
 | **`/iharness-review`** | 整理碎片输入生成带 `[src: INP]` 引用的图文草稿、记录批注、并确认 Promote 进正式文档 | 阶段设计评审 / PRD / 架构确认时 | *(遵循 `input-and-review-lifecycle.md`)* |
 | **`/iharness-close`** | 一键关单：生成关单摘要与 `tags`、校验产出台账、改状态为 `closed`、刷新索引与看板 | 任务验收通过、准备合并分支时 | `iharness close` |
 | **`/iharness-promote`** | 对 `.iharness/` 执行 Diff-Gate，识别 `Common` vs `Project` 变动，辅助 Cherry-pick 上推或回滚 | Worktree 实验成功准备合并/推送时 | `iharness promote-diff` |
-| *(CLI 独立适配命令)* | 单独刷新或扩展各 App 聊天框斜杠命令注册（Antigravity / Codex / Claude / Cursor） | 需要新增端侧适配时 | `iharness register --targets all` |
+| *(CLI 独立适配命令)* | 单独刷新或扩展各 App 聊天框斜杠命令注册（Antigravity / Codex / DeepSeek Harness / Claude / Cursor） | 需要新增端侧适配时 | `iharness register --targets all` |

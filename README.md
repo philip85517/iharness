@@ -28,9 +28,12 @@
   - `commands/`：统一 `/iharness-*` 命令契约、Skill 真源（`skills/`）与零依赖 CLI 驱动（`commands/bin/iharness`）
   - `library/`：可不断扩展的 `workflow-presets/`、通用 `skills/`、`project-template/`
 - `common/commands/bin/iharness`：可执行的本地核心 CLI（支持 `init`、`register`、`ticket`、`input`、`status`、`close`、`promote-diff`）
-- `docs/`：项目初始输入原文与架构决策记录（中英文双语）
+- `docs/`：项目初始输入原文、架构决策与待审核总包（中英文双语）
   - 输入原文：[中文](./docs/inputs/2026-12-19-founding-inputs.zh.md) / [English](./docs/inputs/2026-12-19-founding-inputs.en.md) / [Google Doc 快照](./docs/inputs/gdoc-harness-principles-raw.zh.md)
   - 决策讨论：[中文](./docs/discussions/2026-12-19-v0.1-design-decisions.zh.md) / [English](./docs/discussions/2026-12-19-v0.1-design-decisions.en.md)
+  - 待审核总包（P0）：[中文](./docs/reviews/2026-12-20-p0-review-pack.zh.md) / [English](./docs/reviews/2026-12-20-p0-review-pack.en.md)
+- **多端 Plugin + Workspace Skill 兼容封装**：
+  - 仓库根已内置 `plugin.json`、`.claude-plugin/plugin.json`、`rules/AGENTS.md`、`skills/`、`AGENTS.md`、`.agents/`、`.claude/`、`.cursor/`，开箱兼容 **Antigravity、Codex、DeepSeek Harness (`dsh`)、Claude Code、Cursor**。
 
 ## 3. 快速体验 P0 闭环
 

@@ -7,13 +7,13 @@
 ## 2. 执行步骤（Agent 必须按序引导）
 
 ### Step 1：拷贝部署框架底座并注册聊天框命令
-运行 CLI 将上游 `common/` 与 `project-template/` 物化到 `<project-root>/.iharness/`，并自动写入目标端适配文件（默认 `antigravity,codex`，可用 `--targets all` 同步支持 `claude,cursor`）：
+运行 CLI 将上游 `common/` 与 `project-template/` 物化到 `<project-root>/.iharness/`，并自动写入目标端适配文件（默认 `antigravity,codex,deepseek`，可用 `--targets all` 同步支持 `claude,cursor`）：
 ```bash
 iharness init <project-root> \
   --name "<ProjectName>" \
   --goal "<InitialGoal>" \
   --preset "<PresetID>" \
-  --targets "antigravity,codex"
+  --targets "antigravity,codex,deepseek"
 ```
 同时确保 `.iharness/.gitignore` 忽略派生缓存目录 `project/workspace/runtime/`。
 

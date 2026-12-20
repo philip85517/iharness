@@ -1,0 +1,1 @@
+../common/constitution/AGENTS.md

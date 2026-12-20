@@ -1,0 +1,7 @@
+---
+description: iHarness upstream rules, review workflow, and multi-app skills
+alwaysApply: true
+---
+
+遵循 `AGENTS.md`、`common/constitution/AGENTS.md` 及 `docs/reviews/2026-12-20-p0-review-pack.zh.md`。
+可用斜杠命令位于 `.cursor/commands/iharness-*.md`。
