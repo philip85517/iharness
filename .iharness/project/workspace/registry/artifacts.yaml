@@ -1,0 +1,33 @@
+# 正式产物总台账 (`artifacts.yaml`)
+
+artifacts:
+  - id: ART-001
+    title: iHarness 初始输入汇总（中英文双语 + Google Doc 快照）
+    workflow: software-dev
+    stage: 1-spec
+    path: docs/inputs/2026-12-19-founding-inputs.zh.md
+    version: v0.1
+    status: active
+    ticket_id: self-host-bootstrap
+    sources: [INP-001..INP-008]
+    updated_at: 2026-12-19T21:47:00+08:00
+  - id: ART-002
+    title: iHarness v0.1 架构讨论与关键决策记录（中英文双语）
+    workflow: software-dev
+    stage: 2-arch
+    path: docs/discussions/2026-12-19-v0.1-design-decisions.zh.md
+    version: v0.1
+    status: active
+    ticket_id: self-host-bootstrap
+    sources: [INP-001..INP-008]
+    updated_at: 2026-12-19T21:47:00+08:00
+  - id: ART-003
+    title: iHarness v0.1 P0 待审核文档总包（中英文双语）
+    workflow: software-dev
+    stage: 1-spec
+    path: docs/reviews/2026-12-20-p0-review-pack.zh.md
+    version: v0.1
+    status: draft
+    ticket_id: T-261220-1201-mtjc-p0-review-v1-0
+    sources: [INP-001..INP-008]
+    updated_at: 2026-12-20T10:25:00+08:00

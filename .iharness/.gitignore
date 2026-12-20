@@ -1,0 +1,4 @@
+# iHarness 本地派生缓存（不进 Git，随时由 `iharness status` 重建）
+project/workspace/runtime/tickets.index.tsv
+project/workspace/runtime/dashboard.md
+project/workspace/runtime/worktrees.md

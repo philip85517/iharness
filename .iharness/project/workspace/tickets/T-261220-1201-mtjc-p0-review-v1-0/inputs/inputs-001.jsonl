@@ -1,0 +1,2 @@
+{"_meta": true, "shard": 1, "prev_shard": null, "created_at": "2026-12-20T12:01:39+08:00"}
+{"id": "INP-001", "ts": "2026-12-20T12:01:39+08:00", "source": "chat", "author": "user", "text": "在iharness仓库自身启用自举迭代，以docs/reviews/2026-12-20-p0-review-pack.zh.md为基础逐模块Review定稿并准备第5步对比验证"}

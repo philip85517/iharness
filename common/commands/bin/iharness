@@ -227,10 +227,17 @@ def cmd_init(args: argparse.Namespace) -> None:
     if not src_template.is_dir():
         raise SystemExit(f"Error: 未找到项目模板 {src_template}")
 
+    self_host = getattr(args, "self_host", False)
+    if self_host and not (target_root / "common").is_dir():
+        raise SystemExit(f"Error: --self-host 仅适用于包含 common/ 的上游仓库根目录（当前: {target_root}）。")
+
     if iharness_dir.exists() and args.force:
         shutil.rmtree(iharness_dir)
 
-    shutil.copytree(src_common, iharness_dir / "common", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    if self_host:
+        iharness_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        shutil.copytree(src_common, iharness_dir / "common", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     shutil.copytree(src_template, iharness_dir / "project", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 
     # Configure .gitignore inside .iharness
@@ -276,9 +283,13 @@ def cmd_init(args: argparse.Namespace) -> None:
         },
     )
 
-    print(f"[OK] 已部署 iHarness 至: {iharness_dir}")
+    print(f"[OK] 已部署 iHarness 至: {iharness_dir}" + (" (self-host 模式)" if self_host else ""))
     print(f"     项目名称: {project_name} | 默认工作流: {preset_id}")
-    targets = parse_targets(getattr(args, "targets", "antigravity,codex,deepseek"))
+    raw_targets = getattr(args, "targets", None)
+    if self_host and raw_targets is None:
+        targets = []
+    else:
+        targets = parse_targets(raw_targets or "antigravity,codex,deepseek")
     if targets:
         register_targets(target_root, targets, codex_global=getattr(args, "codex_global", False))
     refresh_status(target_root)
@@ -755,6 +766,8 @@ def register_targets(project_root: Path, targets: list[str], codex_global: bool 
     iharness_dir = find_project_harness_root(project_root)
     skills_src = iharness_dir / "common" / "commands" / "skills"
     if not skills_src.is_dir():
+        skills_src = project_root / "common" / "commands" / "skills"
+    if not skills_src.is_dir():
         raise SystemExit(f"Error: 未找到命令 Skill 目录 {skills_src}")
 
     handlers = {
@@ -780,12 +793,14 @@ def cmd_register(args: argparse.Namespace) -> None:
 
 
 def cmd_promote_diff(args: argparse.Namespace) -> None:
-    """Inspect .iharness/ git changes and classify Common vs Project promote candidates."""
+    """Inspect .iharness/ (and root common/ in self-host) git changes for promotion."""
     iharness_dir = find_project_harness_root(args.project_root)
     project_root = iharness_dir.parent
+    is_self_host = not (iharness_dir / "common").exists() and (project_root / "common").is_dir()
+    diff_paths = [".iharness/", "common/"] if is_self_host else [".iharness/"]
 
     res = subprocess.run(
-        ["git", "-C", str(project_root), "status", "--porcelain", "-uall", "--", ".iharness/"],
+        ["git", "-C", str(project_root), "status", "--porcelain", "-uall", "--", *diff_paths],
         capture_output=True,
         text=True,
     )
@@ -793,7 +808,7 @@ def cmd_promote_diff(args: argparse.Namespace) -> None:
         raise SystemExit("Error: 当前目录不是 Git 仓库，无法执行 git diff 检查。")
 
     changed = [line[3:].strip() for line in res.stdout.splitlines() if line.strip()]
-    common_files = [f for f in changed if f.startswith(".iharness/common/")]
+    common_files = [f for f in changed if f.startswith(".iharness/common/") or (is_self_host and f.startswith("common/"))]
     reusable_proj = [
         f for f in changed
         if f.startswith(".iharness/project/workflow/") or f.startswith(".iharness/project/local-skills/")
@@ -821,8 +836,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--name", help="Project name")
     p_init.add_argument("--goal", help="Initial project goal")
     p_init.add_argument("--preset", default="software-dev", help="Default workflow preset ID")
-    p_init.add_argument("--targets", default="antigravity,codex,deepseek", help="Target apps: antigravity,codex,deepseek,claude,cursor | all | none")
+    p_init.add_argument("--targets", default=None, help="Target apps: antigravity,codex,deepseek,claude,cursor | all | none")
     p_init.add_argument("--codex-global", action="store_true", help="Also export commands to ~/.codex/prompts/")
+    p_init.add_argument("--self-host", action="store_true", help="Initialize only .iharness/project/ in upstream repo without duplicating common/")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing .iharness/")
     p_init.set_defaults(func=cmd_init)
 
