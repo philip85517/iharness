@@ -1,0 +1,29 @@
+# 本项目工程动作映射配置 (`project-ops.yaml`)
+# 由 `ih ops <action>` 统一调用，避免把具体技术栈命令写死在全局 Common 中。
+# 凡标记 require_confirm: true 的高危动作，必须传 `--confirm` 才会执行。
+
+ops:
+  install:
+    cmd: ""
+    desc: "安装项目依赖（如 npm ci / uv sync）"
+    require_confirm: false
+  preview:
+    cmd: ""
+    desc: "启动本地预览或开发服务器（如 npm run dev）"
+    require_confirm: false
+  build:
+    cmd: ""
+    desc: "执行生产构建/编译检查（如 npm run build）"
+    require_confirm: false
+  test:
+    cmd: ""
+    desc: "运行项目测试套件（如 pytest / npm test）"
+    require_confirm: false
+  deploy:
+    cmd: ""
+    desc: "正式发布部署（高危动作，需人工二次确认）"
+    require_confirm: true
+  db_backup:
+    cmd: ""
+    desc: "数据库备份导出（高危动作，需人工二次确认）"
+    require_confirm: true

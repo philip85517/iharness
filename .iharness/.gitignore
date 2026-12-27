@@ -1,4 +1,6 @@
-# iHarness 本地派生缓存（不进 Git，随时由 `iharness status` 重建）
+# iHarness 本地派生缓存与高频过程流水（不进 Git）
 project/workspace/runtime/tickets.index.tsv
 project/workspace/runtime/dashboard.md
 project/workspace/runtime/worktrees.md
+project/workspace/tickets/*/trace/*.jsonl
+project/workspace/tickets/*/trace/handoff.md

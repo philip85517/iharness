@@ -1,2 +1,25 @@
 {"_meta": true, "shard": 1, "prev_shard": null, "created_at": "2026-12-20T12:01:39+08:00"}
 {"id": "INP-001", "ts": "2026-12-20T12:01:39+08:00", "source": "chat", "author": "user", "text": "在iharness仓库自身启用自举迭代，以docs/reviews/2026-12-20-p0-review-pack.zh.md为基础逐模块Review定稿并准备第5步对比验证"}
+{"id": "CMT-002", "ts": "2026-12-27T12:53:03+08:00", "source": "review", "author": "user", "text": "[AGENTS.md L9-10 需拍板选项] 待拍板的选项需要交代清楚上下文，包括历史讨论决策与背景的总结，需要提供这里的一些格式规范，类似于Pulse。决策后大概会影响啥问题等"}
+{"id": "CMT-003", "ts": "2026-12-27T12:53:05+08:00", "source": "review", "author": "user", "text": "[AGENTS.md L18-19 增量推进与门禁] 门禁的标准，要可量化，或者定性可判断，这些规则需要明确下验收的标准；并能够在未来使用中不断完善增加；例如一些特别差的执行结果，有地方能够记录（说明执行的对话，实际的对话，gap较大的自动记录，后续进行统一的rootcause分析），然后批量进行统一整理和迭代"}
+{"id": "CMT-004", "ts": "2026-12-27T12:53:06+08:00", "source": "review", "author": "user", "text": "[AGENTS.md L24-25] 卫生 => 管理"}
+{"id": "CMT-005", "ts": "2026-12-27T12:53:07+08:00", "source": "review", "author": "user", "text": "[AGENTS.md L26-27 热加载与防膨胀] 这里仅加载活跃ticket.md摘要及最新分片尾部=>需要定义一些工具或者收口一些统一的工具吧，不然这个加载动作还是会消耗我的模型窗口上下文"}
+{"id": "CMT-006", "ts": "2026-12-27T12:53:08+08:00", "source": "review", "author": "user", "text": "[task-and-model-routing.md L9-14 模型分级] 这部分抽象的决策，最终还是会落到具体的厂家模型和思考档位，这个配置组合可以有多套，因为有时候需要冲token，需要按照预算消耗的程度，进行高/中两档进行快速切换"}
+{"id": "CMT-007", "ts": "2026-12-27T12:53:10+08:00", "source": "review", "author": "user", "text": "[task-and-model-routing.md L17-18 任务书自包含] 一些上下文背景给到参考时，也需要给出具体关注的范围即可，避免反复读取全量"}
+{"id": "CMT-008", "ts": "2026-12-27T12:53:11+08:00", "source": "review", "author": "user", "text": "[layering-and-boundaries.md L8-9 模板] 这里的.iharness/project的内容，本地project不断产生这些内容，会进入到git进行追踪么？增加common和project项目，原始模版如何下载/复制/部署/迭代，说清楚；同时补充这两块原始的git地址，doc目录"}
+{"id": "CMT-009", "ts": "2026-12-27T12:53:13+08:00", "source": "review", "author": "user", "text": "[layering-and-boundaries.md L25-26 Git仓库] 增加远端项目的git地址，这里的本地地址不一定能够跨机器能够部署和使用"}
+{"id": "CMT-010", "ts": "2026-12-27T12:53:14+08:00", "source": "review", "author": "user", "text": "[checkpoints-and-drift.md L2-3 分级门禁体系] 不同门禁前的token记录，判断各个环节和门禁的token使用量是如何变化的；对于门禁来说，可以看到GAP大的，差别大的不顺利的迭代，可以存储总结整个过程的summary，并进行临时存储，当存储量达到一定阈值时，进行典型case或者批量case的总结迭代，并由人工确认后自迭代我们的验收和workflow"}
+{"id": "CMT-011", "ts": "2026-12-27T12:53:16+08:00", "source": "review", "author": "user", "text": "[p0-review-pack L13-14] 目前ok。过度需要进行量化标准或者定性标准的迭代"}
+{"id": "CMT-012", "ts": "2026-12-27T12:53:17+08:00", "source": "review", "author": "user", "text": "[p0-review-pack L14-15] ok的，但需要关注实例的git追踪迭代，project/common的原始模板迭代"}
+{"id": "CMT-013", "ts": "2026-12-27T12:53:18+08:00", "source": "review", "author": "user", "text": "[p0-review-pack L15-16] 不用。但可以preset一些组合"}
+{"id": "CMT-014", "ts": "2026-12-27T12:53:20+08:00", "source": "review", "author": "user", "text": "[p0-review-pack L16-17] 偏紧，我觉着10轮/5次"}
+{"id": "CMT-015", "ts": "2026-12-27T12:53:22+08:00", "source": "review", "author": "user", "text": "[p0-review-pack L21-22 分片与检索] 核心我想知道，这里的ticket虽然能够分片，但是整体的检索会怎么去做？怎么做是能用代码的能力，而不是token的上下文空间去消耗？因为有些历史的检索避免不了进行历史的全量回溯与查找，包括按按照关键词，按照时间，按照模块等等，得有统一合适的工具去进行批量的检索（不消耗token），这里的分片我觉着核心是要做好热区与冷区的管理，不然page太多很难管理和定位，甚至可以考虑时间多了之后，历史的分片压缩/归档/合并/索引更新等操作来提升性能"}
+{"id": "CMT-016", "ts": "2026-12-27T12:53:23+08:00", "source": "review", "author": "user", "text": "[p0-review-pack L22-23 Pulse信息密度] 有些机器无意义的文字少一些，能用文字的用文字，简单段落展开；太多能用表格的用表格；再不行用图片，尽量减少人工负担；然后这个决策的pulse最好带上非常简短的“前情提示”防止时间长项目多忘记上下文，比较难找"}
+{"id": "CMT-017", "ts": "2026-12-27T12:53:25+08:00", "source": "review", "author": "user", "text": "[p0-review-pack L23-24 活文档vs追加日志] 可以。但核心还是关注这里哪些内容是要进入到git追踪的，哪些是明确不用的"}
+{"id": "CMT-018", "ts": "2026-12-27T12:53:26+08:00", "source": "review", "author": "user", "text": "[p0-review-pack L24-25] ok"}
+{"id": "CMT-019", "ts": "2026-12-27T12:53:27+08:00", "source": "review", "author": "user", "text": "[p0-review-pack L25-26 路由切换确认] 先不用，大方向为自己指定，以任务（历史任务）执行的顺利程度为衡量标准进行调节"}
+{"id": "CMT-020", "ts": "2026-12-27T12:53:28+08:00", "source": "review", "author": "user", "text": "[p0-review-pack L26-27] 可以"}
+{"id": "CMT-021", "ts": "2026-12-27T12:53:29+08:00", "source": "review", "author": "user", "text": "[p0-review-pack L31-32 命令前缀] 前缀能否更短一些？方便高频使用"}
+{"id": "CMT-022", "ts": "2026-12-27T12:53:30+08:00", "source": "review", "author": "user", "text": "[p0-review-pack L32-33 init前引导] 在进行harness-init之前，我觉着还应该有一段引导的提示词文件，能够引导当前的agent加载和安装好所有必要的内容，尤其是iharness-init前的活动"}
+{"id": "CMT-023", "ts": "2026-12-27T12:53:31+08:00", "source": "review", "author": "user", "text": "[p0-review-pack L33-34 多端打包] 先这样，能未来迭代就行了"}
+{"id": "CMT-024", "ts": "2026-12-27T12:53:33+08:00", "source": "review", "author": "user", "text": "[p0-review-pack L34-35 CLI扩展] 目前可以，还可以增加类似worktree的提交/创建新的worktree等；然后对于网页这种，高频的一些预览的命令，编译，安装，预览，正式部署，数据库备份等操作命令看如何封装"}

@@ -1,18 +1,17 @@
 ---
-project_name: "<由 /harness:init 引导填写>"
+project_name: "<由 /ih-init 引导填写>"
 goal: "<一句话说明本项目要解决的核心目标>"
-common_version: "0.1"
-template_version: "0.1"
+common_version: "0.2"
+template_version: "0.2"
 default_workflow: "software-dev"
 gdoc_url: ""
 upstream_repo: "https://github.com/philip85517/iharness.git"
-upstream_common_dir: "/Users/zhoulin/Documents/iharness/common"
 created_at: ""
 ---
 
 # 项目概览与成功标准 (`project.md`)
 
-> 由 `/harness:init` 引导填写。本文件是 Agent 进入本项目时除 `AGENTS.md` 外必须最先读取的上下文锚点。
+> 由 `/ih-init` 引导填写。本文件是 Agent 进入本项目时除 `AGENTS.md` 外必须最先读取的上下文锚点。
 
 ## 1. 核心目标（Goal）
 - <待填写>
@@ -24,8 +23,9 @@ created_at: ""
   - <待填写>
 
 ## 3. 成功标准（Success Criteria）
-- <可量化的验收指标，例如成功率、交付质量、耗时对比>
+- <可量化或定性可判定的验收指标>
 
 ## 4. 外部真源与参考索引
+- 上游框架源：https://github.com/philip85517/iharness.git（`common/`、`common/library/project-template/`、`docs/`）
 - 上游 Google Doc：`<可选>`
-- 主代码仓 / 远端地址：`<可选>`
+- 工程高频动作配置：`project/context/project-ops.yaml`（通过 `ih ops <action>` 调用）

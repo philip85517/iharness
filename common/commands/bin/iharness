@@ -1,19 +1,27 @@
 #!/usr/bin/env python3
-"""iHarness lightweight zero-dependency CLI (Draft v0.1).
+"""iHarness lightweight zero-dependency CLI (Draft v0.2).
 
-Supports P0 core operations:
-- init:         Materialize Common + Project template into target project
+Supports core lifecycle, zero-token retrieval, worktree, project-ops, and retrospective operations:
+- init:         Deploy Common + Project template (supports --from <git-url>, --self-host, --targets)
+- register:     Register /ih-* slash commands into Antigravity, Codex, DeepSeek Harness, Claude, Cursor
 - ticket new:   Create collision-free sortable Ticket with optional prev/parent linking
 - input add:    Append verbatim input with bounded JSONL sharding (50 lines / 32KB)
+- load:         Code-level minimal hot context loader (no full cold-shard reads)
+- search:       Code-level zero-token search across hot tickets and compressed cold archives
+- compact:      Compress closed ticket shards into archive.jsonl.gz while keeping ticket.md searchable
+- wt:           Worktree lifecycle (new / commit / merge / drop) integrated with Tickets & Diff-Gate
+- ops:          Run project-specific high-frequency actions from project-ops.yaml with confirm guards
+- retro:        Record & list Bad Cases; alert when open cases reach batch Root Cause threshold (5)
 - status:       Scan all local git worktrees, rebuild TSV index & Pulse dashboard
 - close:        Close ticket in-place with summary, outcome, tags, and index refresh
-- promote-diff: Inspect .iharness/ changes and classify Common vs Project promote candidates
+- promote-diff: Inspect rule/workflow changes and classify Common vs Project promote candidates
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import gzip
 import hashlib
 import json
 import os
@@ -22,13 +30,16 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 SHARD_MAX_ENTRIES = 50
 SHARD_MAX_BYTES = 32 * 1024
+RETRO_BATCH_THRESHOLD = 5
 BASE36_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 UPSTREAM_REPO_URL = "https://github.com/philip85517/iharness.git"
+ALL_TARGETS = ("antigravity", "codex", "deepseek", "claude", "cursor")
 
 
 def now_iso() -> str:
@@ -67,7 +78,7 @@ def find_project_harness_root(start: str | Path = ".") -> Path:
         iharness = candidate / ".iharness"
         if (iharness / "project").is_dir():
             return iharness
-    raise SystemExit(f"Error: 未找到 .iharness/project 目录（起始路径: {cur}）。请先执行 iharness init。")
+    raise SystemExit(f"Error: 未找到 .iharness/project 目录（起始路径: {cur}）。请先执行 ih init。")
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
@@ -191,8 +202,8 @@ def resolve_ticket_dir(tickets_root: Path, ticket_query: str) -> Path:
 
 
 def extract_pulse_summary(body: str) -> dict[str, str]:
-    """Extract Goal, Progress, Gap, Updated from ## Current Pulse section."""
-    info = {"updated": "", "goal": "", "progress": "", "gap": "", "needs_human": "无"}
+    """Extract Recap, Goal, Progress, Gap, Updated from ## Current Pulse section."""
+    info = {"updated": "", "recap": "", "goal": "", "progress": "", "gap": "", "needs_human": "无"}
     if "## Current Pulse" not in body:
         return info
     pulse_part = body.split("## Current Pulse", 1)[1]
@@ -202,8 +213,21 @@ def extract_pulse_summary(body: str) -> dict[str, str]:
         line = raw_line.strip()
         if line.startswith("- **Updated**:"):
             info["updated"] = line.split(":", 1)[1].strip()
+        elif line.startswith("- **Recap"):
+            info["recap"] = line.split(":", 1)[1].strip()
         elif line.startswith("- **Goal**:"):
             info["goal"] = line.split(":", 1)[1].strip()
+        elif line.startswith("- **Progress**:"):
+            tail = line.split(":", 1)[1].strip()
+            if tail:
+                info["progress"] = tail
+        elif line.startswith("- **Gap & Drift**:"):
+            for seg in line.split(":", 1)[1].split("｜"):
+                seg = seg.strip()
+                if seg.startswith("距门禁还差="):
+                    info["gap"] = seg.split("=", 1)[1].strip()
+                elif seg.startswith("需决策="):
+                    info["needs_human"] = seg.split("=", 1)[1].strip()
         elif line.startswith("- 未闭合 Gap:"):
             info["gap"] = line.split(":", 1)[1].strip()
         elif line.startswith("- 需人工决策:"):
@@ -214,6 +238,41 @@ def extract_pulse_summary(body: str) -> dict[str, str]:
     return info
 
 
+def _resolve_init_source(from_arg: str | None) -> tuple[Path, str, tempfile.TemporaryDirectory[str] | None]:
+    """Resolve upstream common/ path and repo URL from --from (local path or git URL)."""
+    if not from_arg:
+        src_common = upstream_common_root()
+        repo_res = subprocess.run(
+            ["git", "-C", str(src_common.parent), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+        )
+        upstream_repo = repo_res.stdout.strip() if repo_res.returncode == 0 and repo_res.stdout.strip() else UPSTREAM_REPO_URL
+        return src_common, upstream_repo, None
+
+    if from_arg.startswith(("http://", "https://", "git@", "ssh://")):
+        tmpdir = tempfile.TemporaryDirectory(prefix="iharness-src-")
+        res = subprocess.run(
+            ["git", "clone", "--depth", "1", from_arg, tmpdir.name],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            tmpdir.cleanup()
+            raise SystemExit(f"Error: 从远端克隆失败 ({from_arg}): {res.stderr.strip()}")
+        src_common = Path(tmpdir.name) / "common"
+        if not src_common.is_dir():
+            tmpdir.cleanup()
+            raise SystemExit(f"Error: 远端仓库缺少 common/ 目录: {from_arg}")
+        return src_common, from_arg, tmpdir
+
+    local_src = Path(from_arg).expanduser().resolve()
+    src_common = local_src if (local_src / "library").is_dir() else (local_src / "common")
+    if not src_common.is_dir():
+        raise SystemExit(f"Error: 本地源路径缺少 common/ 目录: {local_src}")
+    return src_common, UPSTREAM_REPO_URL, None
+
+
 def cmd_init(args: argparse.Namespace) -> None:
     """Materialize Common + Project template into target project directory."""
     target_root = Path(args.target).resolve()
@@ -222,117 +281,114 @@ def cmd_init(args: argparse.Namespace) -> None:
     if iharness_dir.exists() and not args.force:
         raise SystemExit(f"Error: {iharness_dir} 已存在，如需覆盖初始化请加 --force。")
 
-    src_common = upstream_common_root()
-    src_template = src_common / "library" / "project-template"
-    if not src_template.is_dir():
-        raise SystemExit(f"Error: 未找到项目模板 {src_template}")
+    src_common, upstream_repo, tmpdir = _resolve_init_source(getattr(args, "from_source", None))
+    try:
+        src_template = src_common / "library" / "project-template"
+        if not src_template.is_dir():
+            raise SystemExit(f"Error: 未找到项目模板 {src_template}")
 
-    self_host = getattr(args, "self_host", False)
-    if self_host and not (target_root / "common").is_dir():
-        raise SystemExit(f"Error: --self-host 仅适用于包含 common/ 的上游仓库根目录（当前: {target_root}）。")
+        self_host = getattr(args, "self_host", False)
+        if self_host and not (target_root / "common").is_dir():
+            raise SystemExit(f"Error: --self-host 仅适用于包含 common/ 的上游仓库根目录（当前: {target_root}）。")
 
-    if iharness_dir.exists() and args.force:
-        shutil.rmtree(iharness_dir)
+        if iharness_dir.exists() and args.force:
+            shutil.rmtree(iharness_dir)
 
-    if self_host:
-        iharness_dir.mkdir(parents=True, exist_ok=True)
-    else:
-        shutil.copytree(src_common, iharness_dir / "common", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    shutil.copytree(src_template, iharness_dir / "project", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        if self_host:
+            iharness_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            shutil.copytree(src_common, iharness_dir / "common", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(src_template, iharness_dir / "project", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 
-    # Configure .gitignore inside .iharness
-    snippet = iharness_dir / "project" / ".gitignore.snippet"
-    if snippet.exists():
-        (iharness_dir / ".gitignore").write_text(snippet.read_text(encoding="utf-8"), encoding="utf-8")
-        snippet.unlink()
+        snippet = iharness_dir / "project" / ".gitignore.snippet"
+        if snippet.exists():
+            (iharness_dir / ".gitignore").write_text(snippet.read_text(encoding="utf-8"), encoding="utf-8")
+            snippet.unlink()
 
-    # Instantiate chosen workflow preset
-    preset_id = args.preset
-    preset_src = src_common / "library" / "workflow-presets" / f"{preset_id}.md"
-    if not preset_src.is_file():
-        available = [p.stem for p in (src_common / "library" / "workflow-presets").glob("*.md")]
-        raise SystemExit(f"Error: 未知 preset '{preset_id}'，可选: {', '.join(sorted(available))}")
+        preset_id = args.preset
+        preset_src = src_common / "library" / "workflow-presets" / f"{preset_id}.md"
+        if not preset_src.is_file():
+            available = [p.stem for p in (src_common / "library" / "workflow-presets").glob("*.md")]
+            raise SystemExit(f"Error: 未知 preset '{preset_id}'，可选: {', '.join(sorted(available))}")
 
-    active_dir = iharness_dir / "project" / "workflow" / "active"
-    active_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(preset_src, active_dir / f"{preset_id}.md")
+        active_dir = iharness_dir / "project" / "workflow" / "active"
+        active_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(preset_src, active_dir / f"{preset_id}.md")
 
-    # Update router.md and project.md
-    router_path = iharness_dir / "project" / "workflow" / "router.md"
-    update_frontmatter_file(router_path, {"default_workflow": preset_id})
+        router_path = iharness_dir / "project" / "workflow" / "router.md"
+        update_frontmatter_file(router_path, {"default_workflow": preset_id})
 
-    repo_res = subprocess.run(
-        ["git", "-C", str(src_common.parent), "remote", "get-url", "origin"],
-        capture_output=True,
-        text=True,
-    )
-    upstream_repo = repo_res.stdout.strip() if repo_res.returncode == 0 and repo_res.stdout.strip() else UPSTREAM_REPO_URL
-
-    project_name = args.name or target_root.name
-    goal = args.goal or "<待补充核心项目目标>"
-    project_md = iharness_dir / "project" / "context" / "project.md"
-    update_frontmatter_file(
-        project_md,
-        {
-            "project_name": project_name,
-            "goal": goal,
-            "default_workflow": preset_id,
-            "upstream_repo": upstream_repo,
-            "upstream_common_dir": str(src_common),
-            "created_at": now_iso(),
-        },
-    )
+        project_name = args.name or target_root.name
+        goal = args.goal or "<待补充核心项目目标>"
+        project_md = iharness_dir / "project" / "context" / "project.md"
+        update_frontmatter_file(
+            project_md,
+            {
+                "project_name": project_name,
+                "goal": goal,
+                "default_workflow": preset_id,
+                "upstream_repo": upstream_repo,
+                "created_at": now_iso(),
+            },
+        )
+    finally:
+        if tmpdir is not None:
+            tmpdir.cleanup()
 
     print(f"[OK] 已部署 iHarness 至: {iharness_dir}" + (" (self-host 模式)" if self_host else ""))
     print(f"     项目名称: {project_name} | 默认工作流: {preset_id}")
     raw_targets = getattr(args, "targets", None)
-    if self_host and raw_targets is None:
-        targets = []
-    else:
-        targets = parse_targets(raw_targets or "antigravity,codex,deepseek")
+    targets = [] if (self_host and raw_targets is None) else parse_targets(raw_targets or "antigravity,codex,deepseek")
     if targets:
         register_targets(target_root, targets, codex_global=getattr(args, "codex_global", False))
     refresh_status(target_root)
 
 
-def cmd_ticket_new(args: argparse.Namespace) -> None:
-    """Create a new Ticket directory with sortable collision-free ID."""
-    iharness_dir = find_project_harness_root(args.project_root)
-    project_root = iharness_dir.parent
+def create_ticket_record(
+    project_root: Path,
+    title: str,
+    workflow: str | None = None,
+    goal: str | None = None,
+    tags_raw: str | None = None,
+    prev_query: str | None = None,
+    parent_query: str | None = None,
+) -> str:
+    """Internal helper to create a Ticket and refresh status."""
+    iharness_dir = find_project_harness_root(project_root)
+    base_root = iharness_dir.parent
     tickets_root = iharness_dir / "project" / "workspace" / "tickets"
     tickets_root.mkdir(parents=True, exist_ok=True)
 
     ts_tag = dt.datetime.now().strftime("%y%m%d-%H%M")
-    tid = f"T-{ts_tag}-{short_hash(args.title)}-{slugify(args.title)}"
+    tid = f"T-{ts_tag}-{short_hash(title)}-{slugify(title)}"
     tdir = tickets_root / tid
     tdir.mkdir(parents=True, exist_ok=False)
     for sub in ("inputs", "drafts", "trace"):
         (tdir / sub).mkdir()
 
-    workflow = args.workflow
     if not workflow:
         router_meta, _ = parse_frontmatter((iharness_dir / "project" / "workflow" / "router.md").read_text("utf-8"))
         workflow = str(router_meta.get("default_workflow") or "software-dev")
 
-    tags = [t.strip() for t in args.tags.split(",") if t.strip()] if args.tags else []
-    branch = git_current_branch(project_root)
+    tags = [t.strip() for t in tags_raw.split(",") if t.strip()] if tags_raw else []
+    branch = git_current_branch(base_root)
     created = now_iso()
-    goal = args.goal or args.title
+    goal_text = goal or title
 
     prev_id = None
-    if args.prev:
-        prev_dir = resolve_ticket_dir(tickets_root, args.prev)
+    if prev_query:
+        prev_dir = resolve_ticket_dir(tickets_root, prev_query)
         prev_id = prev_dir.name
         update_frontmatter_file(prev_dir / "ticket.md", {"next_id": tid})
 
     parent_id = None
-    if args.parent:
-        parent_dir = resolve_ticket_dir(tickets_root, args.parent)
+    if parent_query:
+        parent_dir = resolve_ticket_dir(tickets_root, parent_query)
         parent_id = parent_dir.name
 
     meta = {
         "id": tid,
-        "title": args.title,
+        "title": title,
         "status": "in_progress",
         "workflow": workflow,
         "stage": "1-init",
@@ -354,19 +410,16 @@ def cmd_ticket_new(args: argparse.Namespace) -> None:
     }
 
     body = f"""
-# {args.title}
+# {title}
 
 ## Current Pulse
 - **Updated**: {created} (Turn 0)
-- **Goal**: {goal}
+- **Recap (前情提示)**: 新建任务单，承接项目目标并启动 `{workflow}` 流程。
+- **Goal**: {goal_text}
 - **Stage**: {workflow} · Stage 1 (初始化)
-- **Progress**:
-  - 已创建任务 Ticket 并绑定工作流 `{workflow}`
-- **Gap & Drift**:
-  - 对齐度: 正常
-  - 未闭合 Gap: 尚未开始执行 Stage 1 交付
-  - 需人工决策: 无
-- **Next**: 确认或补充原始需求输入后进入 Stage 1
+- **Progress**: 已创建 Ticket `{tid}`（Worktree: `{branch}`）
+- **Gap & Drift**: 对齐度=正常 ｜ 距门禁还差=尚未开始 Stage 1 交付 ｜ 需决策=无
+- **Next**: 留存原始需求后进入 Stage 1
 
 ## Closing Summary
 *(任务关闭时自动写入高密度结论与经验沉淀)*
@@ -375,7 +428,20 @@ def cmd_ticket_new(args: argparse.Namespace) -> None:
     print(f"[OK] 已创建 Ticket: {tid}")
     if prev_id:
         print(f"     已串联前置 Ticket: {prev_id} -> {tid}")
-    refresh_status(project_root)
+    refresh_status(base_root)
+    return tid
+
+
+def cmd_ticket_new(args: argparse.Namespace) -> None:
+    create_ticket_record(
+        Path(args.project_root),
+        title=args.title,
+        workflow=args.workflow,
+        goal=args.goal,
+        tags_raw=args.tags,
+        prev_query=args.prev,
+        parent_query=args.parent,
+    )
 
 
 def _count_shard_entries(shard_path: Path) -> int:
@@ -392,8 +458,14 @@ def cmd_input_add(args: argparse.Namespace) -> None:
     inputs_dir = tdir / "inputs"
     inputs_dir.mkdir(exist_ok=True)
 
+    archived_count = 0
+    archive_gz = inputs_dir / "archive.jsonl.gz"
+    if archive_gz.is_file():
+        with gzip.open(archive_gz, "rt", encoding="utf-8") as gz:
+            archived_count = sum(1 for line in gz if line.strip() and '"_meta"' not in line)
+
     shards = sorted(inputs_dir.glob("inputs-*.jsonl"))
-    total_existing = sum(_count_shard_entries(s) for s in shards)
+    total_existing = archived_count + sum(_count_shard_entries(s) for s in shards)
     if not shards:
         current_shard = inputs_dir / "inputs-001.jsonl"
         current_shard.write_text(
@@ -437,6 +509,209 @@ def cmd_input_add(args: argparse.Namespace) -> None:
     print(f"[OK] 已追加原文 {entry_id} -> {tdir.name}/inputs/{current_shard.name}")
 
 
+def _tail_jsonl(shard_path: Path, tail_n: int) -> list[str]:
+    if not shard_path.is_file():
+        return []
+    entries = [line for line in shard_path.read_text("utf-8").splitlines() if line.strip() and '"_meta"' not in line]
+    return entries[-tail_n:]
+
+
+def cmd_load(args: argparse.Namespace) -> None:
+    """Load minimal hot context for a ticket without flooding context window."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    project_md = iharness_dir / "project" / "context" / "project.md"
+    tickets_root = iharness_dir / "project" / "workspace" / "tickets"
+    tdir = resolve_ticket_dir(tickets_root, args.ticket_id)
+
+    proj_meta, _ = parse_frontmatter(project_md.read_text("utf-8")) if project_md.is_file() else ({}, "")
+    print("=== PROJECT ANCHOR ===")
+    print(f"name={proj_meta.get('project_name')} | workflow={proj_meta.get('default_workflow')} | goal={proj_meta.get('goal')}")
+    print("\n=== TICKET (HOT) ===")
+    print((tdir / "ticket.md").read_text("utf-8").strip())
+
+    inputs_dir = tdir / "inputs"
+    input_shards = sorted(inputs_dir.glob("inputs-*.jsonl")) if inputs_dir.is_dir() else []
+    print(f"\n=== LATEST INPUTS (tail={args.tail}) ===")
+    if input_shards:
+        for line in _tail_jsonl(input_shards[-1], args.tail):
+            print(line)
+    elif (inputs_dir / "archive.jsonl.gz").is_file():
+        print("(冷分片已压缩至 inputs/archive.jsonl.gz；如需检索原文请使用 `ih search`)")
+    else:
+        print("(暂无输入)")
+
+    trace_dir = tdir / "trace"
+    trace_shards = sorted(trace_dir.glob("trace-*.jsonl")) if trace_dir.is_dir() else []
+    if trace_shards:
+        print(f"\n=== LATEST TRACE (tail={args.tail}) ===")
+        for line in _tail_jsonl(trace_shards[-1], args.tail):
+            print(line)
+
+
+def cmd_search(args: argparse.Namespace) -> None:
+    """Zero-token code-level search across hot tickets and compressed cold archives."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    tickets_root = iharness_dir / "project" / "workspace" / "tickets"
+    if not tickets_root.is_dir():
+        print("[SEARCH] 暂无 tickets 目录。")
+        return
+
+    try:
+        pattern = re.compile(args.query, re.IGNORECASE)
+    except re.error as exc:
+        raise SystemExit(f"Error: 正则表达式无效: {exc}") from exc
+
+    hits: list[str] = []
+    limit = args.limit
+    since_tag = args.since.replace("-", "") if args.since else None
+
+    for tdir in sorted(tickets_root.iterdir(), reverse=True):
+        if not tdir.is_dir() or tdir.name == "_inbox":
+            continue
+        tfile = tdir / "ticket.md"
+        if not tfile.is_file():
+            continue
+        if since_tag and tdir.name.startswith("T-") and len(tdir.name) >= 8:
+            if tdir.name[2:8] < since_tag[:6]:
+                continue
+
+        meta, _ = parse_frontmatter(tfile.read_text("utf-8"))
+        if args.workflow and str(meta.get("workflow")) != args.workflow:
+            continue
+        if args.tag:
+            tags = [str(t).lower() for t in (meta.get("tags") or [])]
+            if args.tag.lower() not in tags:
+                continue
+
+        is_closed = str(meta.get("status")) in ("closed", "dropped")
+        if args.scope == "hot" and is_closed:
+            continue
+        if args.scope == "cold" and not is_closed:
+            continue
+
+        # 1. Search ticket.md
+        for idx, line in enumerate(tfile.read_text("utf-8").splitlines(), start=1):
+            if pattern.search(line):
+                hits.append(f"{tdir.name}\tticket.md:{idx}\t{line.strip()[:120]}")
+                if len(hits) >= limit:
+                    break
+        if len(hits) >= limit:
+            break
+
+        # 2. Search plain inputs/*.jsonl
+        inputs_dir = tdir / "inputs"
+        if inputs_dir.is_dir():
+            for shard in sorted(inputs_dir.glob("inputs-*.jsonl")):
+                for idx, line in enumerate(shard.read_text("utf-8").splitlines(), start=1):
+                    if pattern.search(line):
+                        hits.append(f"{tdir.name}\t{shard.name}:{idx}\t{line.strip()[:120]}")
+                        if len(hits) >= limit:
+                            break
+                if len(hits) >= limit:
+                    break
+            if len(hits) >= limit:
+                break
+
+            # 3. Search compressed archive.jsonl.gz when scope in (cold, all)
+            archive_gz = inputs_dir / "archive.jsonl.gz"
+            if args.scope in ("cold", "all") and archive_gz.is_file():
+                with gzip.open(archive_gz, "rt", encoding="utf-8") as gz:
+                    for idx, line in enumerate(gz, start=1):
+                        if pattern.search(line):
+                            hits.append(f"{tdir.name}\tarchive.jsonl.gz:{idx}\t{line.strip()[:120]}")
+                            if len(hits) >= limit:
+                                break
+                if len(hits) >= limit:
+                    break
+
+    print(f"[SEARCH] 匹配 '{args.query}'（scope={args.scope}），共命中 {len(hits)} 条：")
+    for h in hits:
+        print(f"  {h}")
+
+
+def cmd_compact(args: argparse.Namespace) -> None:
+    """Compress closed ticket shards into archive.jsonl.gz while keeping ticket.md searchable."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    project_root = iharness_dir.parent
+    tickets_root = iharness_dir / "project" / "workspace" / "tickets"
+    cutoff = dt.datetime.now().astimezone() - dt.timedelta(days=args.older_than)
+
+    candidates: list[Path] = []
+    if args.ticket_id:
+        candidates.append(resolve_ticket_dir(tickets_root, args.ticket_id))
+    else:
+        for tdir in sorted(tickets_root.iterdir()):
+            if tdir.is_dir() and tdir.name != "_inbox":
+                candidates.append(tdir)
+
+    compacted = 0
+    for tdir in candidates:
+        tfile = tdir / "ticket.md"
+        if not tfile.is_file():
+            continue
+        meta, _ = parse_frontmatter(tfile.read_text("utf-8"))
+        if str(meta.get("status")) not in ("closed", "dropped"):
+            continue
+        if not args.ticket_id and meta.get("closed_at"):
+            try:
+                closed_dt = dt.datetime.fromisoformat(str(meta["closed_at"]))
+                if closed_dt.tzinfo is None:
+                    closed_dt = closed_dt.replace(tzinfo=cutoff.tzinfo)
+                if closed_dt > cutoff:
+                    continue
+            except ValueError:
+                pass
+
+        inputs_dir = tdir / "inputs"
+        shards = sorted(inputs_dir.glob("inputs-*.jsonl")) if inputs_dir.is_dir() else []
+        trace_dir = tdir / "trace"
+        traces = sorted(trace_dir.glob("trace-*.jsonl")) if trace_dir.is_dir() else []
+        if not shards and not traces:
+            continue
+
+        if args.dry_run:
+            print(f"[DRY-RUN] 将压缩 {tdir.name}: {len(shards)} 个输入分片, {len(traces)} 个轨迹分片")
+            compacted += 1
+            continue
+
+        if shards:
+            archive_gz = inputs_dir / "archive.jsonl.gz"
+            with gzip.open(archive_gz, "at", encoding="utf-8") as gz:
+                for shard in shards:
+                    for line in shard.read_text("utf-8").splitlines():
+                        if line.strip() and '"_meta"' not in line:
+                            gz.write(line + "\n")
+                    shard.unlink()
+
+        for tr in traces:
+            tr.unlink()
+        compacted += 1
+        print(f"[OK] 已冷归档压缩 {tdir.name}（明文 ticket.md 保留在原地）")
+
+    print(f"[COMPACT] 完成，共处理 {compacted} 个已关闭 Ticket。")
+    if compacted and not args.dry_run:
+        refresh_status(project_root)
+
+
+def _count_open_retros(iharness_dir: Path) -> tuple[int, list[dict[str, Any]]]:
+    retro_dir = iharness_dir / "project" / "workspace" / "retrospectives"
+    if not retro_dir.is_dir():
+        return 0, []
+    cases: list[dict[str, Any]] = []
+    for f in sorted(retro_dir.glob("R-*.md"), reverse=True):
+        meta, _ = parse_frontmatter(f.read_text("utf-8"))
+        cases.append({
+            "id": str(meta.get("id") or f.stem),
+            "ticket_id": str(meta.get("ticket_id") or "-"),
+            "status": str(meta.get("status") or "open"),
+            "stage": str(meta.get("stage") or "-"),
+            "gap": str(meta.get("gap") or ""),
+            "path": f.name,
+        })
+    open_cnt = sum(1 for c in cases if c["status"] == "open")
+    return open_cnt, cases
+
+
 def refresh_status(project_root: Path, as_json: bool = False) -> None:
     """Scan all local git worktrees, aggregate Pulse cards, rebuild TSV index & Dashboard."""
     iharness_dir = find_project_harness_root(project_root)
@@ -473,6 +748,7 @@ def refresh_status(project_root: Path, as_json: bool = False) -> None:
                 "tags": meta.get("tags") or [],
                 "updated_at": updated,
                 "outcome": str(meta.get("outcome") or "pending"),
+                "recap": pulse["recap"],
                 "goal": pulse["goal"],
                 "progress": pulse["progress"],
                 "gap": pulse["gap"],
@@ -484,8 +760,8 @@ def refresh_status(project_root: Path, as_json: bool = False) -> None:
                 collected[tid] = record
 
     items = sorted(collected.values(), key=lambda r: r["id"], reverse=True)
+    open_retros, _ = _count_open_retros(iharness_dir)
 
-    # 1. Write runtime/tickets.index.tsv
     tsv_lines = ["id\tstatus\tworkflow\tupdated_at\ttags\ttitle\tpath"]
     for r in items:
         tags_str = ",".join(r["tags"])
@@ -494,13 +770,11 @@ def refresh_status(project_root: Path, as_json: bool = False) -> None:
         )
     (runtime_dir / "tickets.index.tsv").write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
 
-    # 2. Write runtime/worktrees.md
     wt_lines = ["# 活跃 Worktree 列表", "", f"*Updated: {now_iso()}*", "", "| 分支 | 路径 |", "| :--- | :--- |"]
     for wt_path, wt_branch in worktrees:
         wt_lines.append(f"| `{wt_branch}` | `{wt_path}` |")
     (runtime_dir / "worktrees.md").write_text("\n".join(wt_lines) + "\n", encoding="utf-8")
 
-    # 3. Write runtime/dashboard.md
     attention = [
         r for r in items
         if r["status"] not in ("closed", "dropped")
@@ -512,24 +786,27 @@ def refresh_status(project_root: Path, as_json: bool = False) -> None:
     dash = [
         "# iHarness 全局态势驾驶舱 (`dashboard.md`)",
         "",
-        f"> **自动聚合时间**：{now_iso()} ｜ **活跃 Worktree 数**：{len(worktrees)} ｜ **活跃任务**：{len(attention) + len(active)} ｜ **已关闭**：{len(closed)}",
+        f"> **自动聚合时间**：{now_iso()} ｜ **活跃 Worktree**：{len(worktrees)} ｜ **活跃任务**：{len(attention) + len(active)} ｜ **已关闭**：{len(closed)} ｜ **待复盘 Bad Case**：{open_retros}",
         "",
-        "## 🚨 需人工介入 / 阻塞任务",
+        "## 🚨 需人工介入 / 阻塞 / 复盘提醒",
     ]
+    if open_retros >= RETRO_BATCH_THRESHOLD:
+        dash.append(f"- **⚠️ Bad Case 达阈值**：当前有 `{open_retros}` 条未复盘失败案例（阈值={RETRO_BATCH_THRESHOLD}），建议运行 `ih retro list` 批量做 Root Cause 并迭代规则！")
     if not attention:
-        dash.append("- 暂无阻塞或需人工拍板的任务。")
+        if open_retros < RETRO_BATCH_THRESHOLD:
+            dash.append("- 暂无阻塞或需人工拍板的任务。")
     else:
         for r in attention:
-            dash.append(f"- **`{r['id']}`** ({r['worktree']} · {r['stage']}) | Goal: {r['goal']} | 需决策: **{r['needs_human']}** | Gap: {r['gap']}")
+            dash.append(f"- **`{r['id']}`** ({r['worktree']} · {r['stage']}) | 前情: {r['recap']} | Goal: {r['goal']} | 需决策: **{r['needs_human']}** | Gap: {r['gap']}")
 
-    dash.extend(["", "## 🔄 进行中任务（Goal / Progress / Gap）", ""])
+    dash.extend(["", "## 🔄 进行中任务（Recap / Goal / Progress / Gap）", ""])
     if not active:
         dash.append("- 暂无进行中任务。")
     else:
-        dash.append("| Ticket ID | Worktree | Workflow · Stage | 目标锚点 (Goal) | 最近进展 (Progress) | Gap 自检 |")
-        dash.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
+        dash.append("| Ticket ID | Worktree | 流程·阶段 | 前情提示 (Recap) | 目标锚点 (Goal) | 最近进展 | Gap 自检 |")
+        dash.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
         for r in active:
-            dash.append(f"| `{r['id']}` | `{r['worktree']}` | {r['workflow']} · {r['stage']} | {r['goal']} | {r['progress']} | {r['gap']} |")
+            dash.append(f"| `{r['id']}` | `{r['worktree']}` | {r['workflow']}·{r['stage']} | {r['recap']} | {r['goal']} | {r['progress']} | {r['gap']} |")
 
     dash.extend(["", "## ✅ 最近已关闭任务", ""])
     if not closed:
@@ -541,9 +818,11 @@ def refresh_status(project_root: Path, as_json: bool = False) -> None:
     (runtime_dir / "dashboard.md").write_text("\n".join(dash) + "\n", encoding="utf-8")
 
     if as_json:
-        print(json.dumps({"worktrees": len(worktrees), "tickets": items}, ensure_ascii=False, indent=2))
+        print(json.dumps({"worktrees": len(worktrees), "open_retros": open_retros, "tickets": items}, ensure_ascii=False, indent=2))
     else:
-        print(f"[STATUS] 扫描 {len(worktrees)} 个 Worktree，共 {len(items)} 个 Ticket（关注 {len(attention)} / 进行中 {len(active)} / 已关 {len(closed)}）")
+        print(f"[STATUS] 扫描 {len(worktrees)} 个 Worktree，共 {len(items)} 个 Ticket（关注 {len(attention)} / 进行中 {len(active)} / 已关 {len(closed)} / BadCase {open_retros}）")
+        if open_retros >= RETRO_BATCH_THRESHOLD:
+            print(f"[ALERT]  待复盘 Bad Case 已达 {open_retros} 条（>={RETRO_BATCH_THRESHOLD}），请运行 `ih retro list` 批量分析！")
         print(f"         已刷新: {runtime_dir / 'dashboard.md'}")
 
 
@@ -593,9 +872,6 @@ def cmd_close(args: argparse.Namespace) -> None:
     refresh_status(project_root)
 
 
-ALL_TARGETS = ("antigravity", "codex", "deepseek", "claude", "cursor")
-
-
 def parse_targets(raw: str | None) -> list[str]:
     """Parse target app list for slash command / skill registration."""
     if not raw:
@@ -631,19 +907,24 @@ def _upsert_fenced_block(path: Path, marker: str, content: str) -> None:
 
 
 def _link_skill_dirs(skills_src: Path, target_dir: Path) -> list[str]:
-    """Create relative symlinks (with copy fallback) for each iharness-* skill."""
+    """Create relative symlinks (with copy fallback) for each ih-* skill, removing legacy iharness-* links."""
     target_dir.mkdir(parents=True, exist_ok=True)
+    for old in target_dir.glob("iharness-*"):
+        if old.is_symlink():
+            old.unlink()
+        elif old.is_dir():
+            shutil.rmtree(old)
+
     linked: list[str] = []
     for skill_dir in sorted(skills_src.iterdir()):
         if not skill_dir.is_dir() or not (skill_dir / "SKILL.md").is_file():
             continue
         dest = target_dir / skill_dir.name
         rel_src = Path(os.path.relpath(skill_dir, start=target_dir))
-        if dest.is_symlink() or dest.exists():
-            if dest.is_symlink():
-                dest.unlink()
-            else:
-                shutil.rmtree(dest)
+        if dest.is_symlink():
+            dest.unlink()
+        elif dest.exists():
+            shutil.rmtree(dest)
         try:
             dest.symlink_to(rel_src)
         except OSError:
@@ -685,7 +966,7 @@ def _register_antigravity(project_root: Path, skills_src: Path) -> None:
         "- 通用准则：`.iharness/common/constitution/AGENTS.md`\n"
         "- 项目概览：`.iharness/project/context/project.md`\n"
         "- 工作流路由：`.iharness/project/workflow/router.md`\n"
-        "- 活跃状态：`iharness status`（`.iharness/project/workspace/runtime/dashboard.md`）\n",
+        "- 零 Token 加载与看板：`ih load <id>` / `ih status`\n",
         encoding="utf-8",
     )
 
@@ -698,10 +979,10 @@ def _register_agentskills_standard(project_root: Path, skills_src: Path) -> None
         "iharness",
         "# iHarness Engineering Context\n\n"
         "本项目已接入 iHarness。执行任务前先读取：\n"
-        "- `.iharness/common/constitution/AGENTS.md`（通用行为、防走偏与 Pulse 汇报规范）\n"
+        "- `.iharness/common/constitution/AGENTS.md`（通用行为、防走偏、Pulse 与 Decision Card 规范）\n"
         "- `.iharness/project/context/project.md`（项目目标、范围与约束）\n"
         "- `.iharness/project/workflow/router.md`（工作流路由与阶段门禁）\n"
-        "- 可用斜杠命令 Skills 位于 `.agents/skills/iharness-*`（`/iharness-init`、`/iharness-status`、`/iharness-ticket`、`/iharness-workflow`、`/iharness-review`、`/iharness-close`、`/iharness-promote`）。",
+        "- 可用短斜杠命令 Skills 位于 `.agents/skills/ih-*`（`/ih-init`、`/ih-status`、`/ih-ticket`、`/ih-wf`、`/ih-review`、`/ih-close`、`/ih-promote`）。",
     )
     _link_skill_dirs(skills_src, project_root / ".agents" / "skills")
 
@@ -735,7 +1016,7 @@ def _register_claude(project_root: Path, skills_src: Path) -> None:
         "iharness",
         "# iHarness Context\n\n"
         "本项目由 iHarness 管理。执行任务前先阅读 `.iharness/common/constitution/AGENTS.md`、`.iharness/project/context/project.md` 与 `.iharness/project/workflow/router.md`。\n"
-        "已注册斜杠命令：`/iharness-init`、`/iharness-ticket`、`/iharness-workflow`、`/iharness-status`、`/iharness-review`、`/iharness-close`、`/iharness-promote`。",
+        "已注册短斜杠命令：`/ih-init`、`/ih-ticket`、`/ih-wf`、`/ih-status`、`/ih-review`、`/ih-close`、`/ih-promote`。",
     )
 
 
@@ -743,6 +1024,8 @@ def _register_cursor(project_root: Path, skills_src: Path) -> None:
     """Register .cursor/commands/ markdown commands and .cursor/rules/iharness.mdc."""
     cmd_dir = project_root / ".cursor" / "commands"
     cmd_dir.mkdir(parents=True, exist_ok=True)
+    for old in cmd_dir.glob("iharness-*.md"):
+        old.unlink()
     for skill_dir in sorted(skills_src.iterdir()):
         skill_md = skill_dir / "SKILL.md"
         if skill_dir.is_dir() and skill_md.is_file():
@@ -783,7 +1066,6 @@ def register_targets(project_root: Path, targets: list[str], codex_global: bool 
 
 
 def cmd_register(args: argparse.Namespace) -> None:
-    """Register iHarness slash commands / skills into target coding apps."""
     iharness_dir = find_project_harness_root(args.project_root)
     targets = parse_targets(args.targets)
     if not targets:
@@ -792,15 +1074,15 @@ def cmd_register(args: argparse.Namespace) -> None:
     register_targets(iharness_dir.parent, targets, codex_global=args.codex_global)
 
 
-def cmd_promote_diff(args: argparse.Namespace) -> None:
-    """Inspect .iharness/ (and root common/ in self-host) git changes for promotion."""
-    iharness_dir = find_project_harness_root(args.project_root)
-    project_root = iharness_dir.parent
-    is_self_host = not (iharness_dir / "common").exists() and (project_root / "common").is_dir()
+def _compute_promote_diff(project_root: Path) -> tuple[list[str], list[str], list[str]]:
+    """Return (common_files, reusable_proj, instance_files) from git status."""
+    iharness_dir = find_project_harness_root(project_root)
+    base_root = iharness_dir.parent
+    is_self_host = not (iharness_dir / "common").exists() and (base_root / "common").is_dir()
     diff_paths = [".iharness/", "common/"] if is_self_host else [".iharness/"]
 
     res = subprocess.run(
-        ["git", "-C", str(project_root), "status", "--porcelain", "-uall", "--", *diff_paths],
+        ["git", "-C", str(base_root), "status", "--porcelain", "-uall", "--", *diff_paths],
         capture_output=True,
         text=True,
     )
@@ -814,8 +1096,16 @@ def cmd_promote_diff(args: argparse.Namespace) -> None:
         if f.startswith(".iharness/project/workflow/") or f.startswith(".iharness/project/local-skills/")
     ]
     instance_files = [f for f in changed if f not in common_files and f not in reusable_proj]
+    return common_files, reusable_proj, instance_files
 
-    print(f"[PROMOTE-DIFF] 检测到 .iharness/ 未提交变更共 {len(changed)} 个文件:")
+
+def cmd_promote_diff(args: argparse.Namespace) -> None:
+    """Inspect .iharness/ (and root common/ in self-host) git changes for promotion."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    common_files, reusable_proj, instance_files = _compute_promote_diff(iharness_dir.parent)
+    total = len(common_files) + len(reusable_proj) + len(instance_files)
+
+    print(f"[PROMOTE-DIFF] 检测到规则/配置未提交变更共 {total} 个文件:")
     print(f"  1) Common 仓候选 (建议确认后 Promote 至全局 Common): {len(common_files)}")
     for f in common_files:
         print(f"     - {f}")
@@ -827,22 +1117,263 @@ def cmd_promote_diff(args: argparse.Namespace) -> None:
         print(f"     - {f}")
 
 
+def cmd_wt_new(args: argparse.Namespace) -> None:
+    """Create a sibling git worktree, optionally copy .env, and create a linked Ticket."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    repo_root = iharness_dir.parent
+    branch = args.branch
+    wt_slug = slugify(branch, max_len=32)
+    wt_path = Path(args.path).resolve() if args.path else (repo_root.parent / f"{repo_root.name}-wt-{wt_slug}")
+
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "worktree", "add", "-b", branch, str(wt_path)],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        raise SystemExit(f"Error: 创建 worktree 失败: {res.stderr.strip()}")
+
+    if args.copy_env:
+        for env_name in (".env", ".env.local"):
+            src_env = repo_root / env_name
+            if src_env.is_file():
+                ign = subprocess.run(["git", "-C", str(repo_root), "check-ignore", "-q", env_name])
+                if ign.returncode == 0:
+                    shutil.copy2(src_env, wt_path / env_name)
+                    print(f"[OK] 已复制 {env_name} 至 {wt_path}")
+                else:
+                    print(f"[WARN] `{env_name}` 未在 .gitignore 中忽略，已跳过复制以防误提交密钥。")
+
+    print(f"[OK] 已创建 Worktree: {wt_path} (branch: {branch})")
+    if not args.no_ticket:
+        if (wt_path / ".iharness" / "project").is_dir():
+            create_ticket_record(
+                wt_path,
+                title=args.title or branch,
+                workflow=args.workflow,
+                goal=args.goal,
+                parent_query=args.parent,
+            )
+        else:
+            print("[WARN] 主分支的 .iharness/ 尚未 commit，新 Worktree 暂未包含它；已跳过自动建单（建议先 commit .iharness/）。")
+
+
+def cmd_wt_commit(args: argparse.Namespace) -> None:
+    """Stage and commit changes in the current worktree."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    wt_root = iharness_dir.parent
+    add_res = subprocess.run(["git", "-C", str(wt_root), "add", "-A"], capture_output=True, text=True)
+    if add_res.returncode != 0:
+        raise SystemExit(f"Error: git add 失败: {add_res.stderr.strip()}")
+    cmt_res = subprocess.run(["git", "-C", str(wt_root), "commit", "-m", args.message], capture_output=True, text=True)
+    if cmt_res.returncode != 0:
+        raise SystemExit(f"Error: git commit 失败: {(cmt_res.stderr or cmt_res.stdout).strip()}")
+    print(cmt_res.stdout.strip())
+
+
+def cmd_wt_merge(args: argparse.Namespace) -> None:
+    """Run Diff-Gate check and merge current worktree branch into target branch."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    wt_root = iharness_dir.parent
+    cur_branch = git_current_branch(wt_root)
+    if cur_branch in ("main", "master", args.into):
+        raise SystemExit(f"Error: 当前已在目标分支 `{cur_branch}`，请在子 Worktree 分支运行 `ih wt merge`。")
+
+    common_files, reusable_proj, _ = _compute_promote_diff(wt_root)
+    if common_files or reusable_proj:
+        print(f"[DIFF-GATE] 注意：当前存在未提交规则变更（Common={len(common_files)}, Project模板={len(reusable_proj)}），请确认已提交或先运行 `ih promote-diff`。")
+
+    if args.close:
+        cmd_close(argparse.Namespace(
+            project_root=str(wt_root),
+            ticket_id=args.close,
+            summary=args.summary or f"Merged worktree `{cur_branch}` into `{args.into}`",
+            tags=None,
+            outcome="completed",
+        ))
+        subprocess.run(["git", "-C", str(wt_root), "add", ".iharness/project/workspace/tickets/"], capture_output=True, text=True)
+        subprocess.run(
+            ["git", "-C", str(wt_root), "commit", "-m", f"chore: close ticket {args.close}"],
+            capture_output=True,
+            text=True,
+        )
+
+    worktrees = git_worktree_roots(wt_root)
+    target_wt = next((p for p, b in worktrees if b == args.into), None)
+    if target_wt is None:
+        raise SystemExit(f"Error: 未找到挂载分支 `{args.into}` 的本地 Worktree。")
+
+    merge_res = subprocess.run(
+        ["git", "-C", str(target_wt), "merge", "--no-ff", cur_branch, "-m", f"merge: {cur_branch}"],
+        capture_output=True,
+        text=True,
+    )
+    if merge_res.returncode != 0:
+        raise SystemExit(f"Error: 合并 `{cur_branch}` 至 `{args.into}` 失败: {(merge_res.stderr or merge_res.stdout).strip()}")
+    print(f"[OK] 已将 `{cur_branch}` 合并至 `{args.into}` ({target_wt})。验证无误后可运行 `ih wt drop {cur_branch}` 清理。")
+
+
+def cmd_wt_drop(args: argparse.Namespace) -> None:
+    """Safely remove a worktree and delete its local branch."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    repo_root = iharness_dir.parent
+    worktrees = git_worktree_roots(repo_root)
+
+    target_path: Path | None = None
+    target_branch: str | None = None
+    for wt_path, wt_branch in worktrees:
+        if args.target == wt_branch or Path(args.target).resolve() == wt_path:
+            target_path = wt_path
+            target_branch = wt_branch
+            break
+    if target_path is None:
+        raise SystemExit(f"Error: 未找到匹配的 Worktree: {args.target}")
+    if target_path == repo_root.resolve():
+        raise SystemExit("Error: 禁止删除当前主工作区自身，请在主干目录执行删除子 Worktree。")
+
+    rm_cmd = ["git", "-C", str(repo_root), "worktree", "remove"] + (["--force"] if args.force else []) + [str(target_path)]
+    rm_res = subprocess.run(rm_cmd, capture_output=True, text=True)
+    if rm_res.returncode != 0:
+        raise SystemExit(f"Error: 移除 Worktree 失败: {rm_res.stderr.strip()}")
+
+    if target_branch and target_branch not in ("detached", "main", "master"):
+        flag = "-D" if args.force else "-d"
+        subprocess.run(["git", "-C", str(repo_root), "branch", flag, target_branch], capture_output=True, text=True)
+    print(f"[OK] 已清理 Worktree `{target_branch}` ({target_path})")
+    refresh_status(repo_root)
+
+
+def _parse_project_ops(ops_file: Path) -> dict[str, dict[str, Any]]:
+    """Parse 2-level ops mapping from project-ops.yaml using stdlib only."""
+    if not ops_file.is_file():
+        raise SystemExit(f"Error: 未找到工程动作配置文件 {ops_file}")
+    ops: dict[str, dict[str, Any]] = {}
+    in_ops = False
+    cur_action: str | None = None
+    for raw in ops_file.read_text("utf-8").splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            in_ops = stripped == "ops:"
+            cur_action = None
+            continue
+        if not in_ops:
+            continue
+        if indent == 2 and stripped.endswith(":"):
+            cur_action = stripped[:-1].strip()
+            ops[cur_action] = {"cmd": "", "desc": "", "require_confirm": False}
+        elif indent >= 4 and cur_action and ":" in stripped:
+            k, v = stripped.split(":", 1)
+            k = k.strip()
+            v = v.strip().strip("\"'")
+            if k == "require_confirm":
+                ops[cur_action][k] = v.lower() == "true"
+            else:
+                ops[cur_action][k] = v
+    return ops
+
+
+def cmd_ops(args: argparse.Namespace) -> None:
+    """Execute a project-defined engineering command from project-ops.yaml."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    project_root = iharness_dir.parent
+    ops_file = iharness_dir / "project" / "context" / "project-ops.yaml"
+    ops = _parse_project_ops(ops_file)
+
+    if args.action == "list":
+        print("[OPS] 当前项目可执行的工程动作:")
+        for name, cfg in ops.items():
+            mark = " [高危需--confirm]" if cfg.get("require_confirm") else ""
+            cmd_preview = cfg.get("cmd") or "<未配置>"
+            print(f"  - {name}{mark}: {cmd_preview} ({cfg.get('desc')})")
+        return
+
+    if args.action not in ops:
+        raise SystemExit(f"Error: 未知动作 '{args.action}'，可选: {', '.join(ops.keys())} / list")
+    cfg = ops[args.action]
+    cmd_str = str(cfg.get("cmd") or "").strip()
+    if not cmd_str:
+        raise SystemExit(f"Error: `{args.action}` 尚未配置命令，请在 {ops_file} 中填写 `cmd`。")
+
+    if cfg.get("require_confirm") and not args.confirm:
+        raise SystemExit(
+            f"[BLOCKED] `{args.action}` 为高危操作（将执行: `{cmd_str}`）。请经人工确认后追加 `--confirm` 执行。"
+        )
+
+    print(f"[OPS] 执行 `{args.action}`: {cmd_str}")
+    res = subprocess.run(cmd_str, shell=True, cwd=str(project_root))
+    if res.returncode != 0:
+        raise SystemExit(res.returncode)
+
+
+def cmd_retro_add(args: argparse.Namespace) -> None:
+    """Record a lightweight Bad Case retrospective for future batch Root Cause analysis."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    project_root = iharness_dir.parent
+    tickets_root = iharness_dir / "project" / "workspace" / "tickets"
+    tdir = resolve_ticket_dir(tickets_root, args.ticket_id)
+    tmeta, _ = parse_frontmatter((tdir / "ticket.md").read_text("utf-8"))
+
+    retro_dir = iharness_dir / "project" / "workspace" / "retrospectives"
+    retro_dir.mkdir(parents=True, exist_ok=True)
+    ts_tag = dt.datetime.now().strftime("%y%m%d-%H%M")
+    rid = f"R-{ts_tag}-{short_hash(args.gap)}-{slugify(args.gap, max_len=16)}"
+
+    meta = {
+        "id": rid,
+        "ticket_id": tdir.name,
+        "workflow": str(tmeta.get("workflow") or "-"),
+        "stage": args.stage or str(tmeta.get("stage") or "-"),
+        "status": "open",
+        "gap": args.gap,
+        "created_at": now_iso(),
+    }
+    body = f"""
+# Bad Case 复盘: {rid}
+
+- **关联 Ticket**: `{tdir.name}` (`{meta['workflow']}` · `{meta['stage']}`)
+- **核心 Gap（目标 vs 实际）**: {args.gap}
+- **疑似根因（Root Cause）**: {args.cause}
+- **改进建议**: {args.suggestion or '<待批量复盘时补充>'}
+"""
+    (retro_dir / f"{rid}.md").write_text(format_frontmatter(meta) + body, encoding="utf-8")
+    open_cnt, _ = _count_open_retros(iharness_dir)
+    print(f"[OK] 已记录 Bad Case: {rid}（当前未复盘总计: {open_cnt} 条）")
+    if open_cnt >= RETRO_BATCH_THRESHOLD:
+        print(f"[ALERT] 未复盘 Bad Case 已达 {open_cnt} 条（阈值 {RETRO_BATCH_THRESHOLD}），建议开展批量 Root Cause 分析并迭代门禁！")
+    refresh_status(project_root)
+
+
+def cmd_retro_list(args: argparse.Namespace) -> None:
+    """List recorded Bad Cases and check whether batch Root Cause threshold is met."""
+    iharness_dir = find_project_harness_root(args.project_root)
+    open_cnt, cases = _count_open_retros(iharness_dir)
+    print(f"[RETRO] 共 {len(cases)} 条复盘记录（待复盘 open={open_cnt}，批量分析阈值={RETRO_BATCH_THRESHOLD}）：")
+    for c in cases:
+        print(f"  - {c['id']} [{c['status']}] | {c['ticket_id']} ({c['stage']}) | Gap: {c['gap']}")
+    if open_cnt >= RETRO_BATCH_THRESHOLD:
+        print(f"\n[ACTION] 已触发批量复盘阈值！请汇总上述 open 案例进行 Root Cause 聚类，经人工确认后更新 Workflow/门禁。")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="iharness", description="iHarness P0 CLI")
+    parser = argparse.ArgumentParser(prog="ih", description="iHarness v0.2 CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser("init", help="Deploy iHarness into target project")
     p_init.add_argument("target", help="Target project directory")
+    p_init.add_argument("--from", dest="from_source", help="Upstream local path or git URL")
     p_init.add_argument("--name", help="Project name")
     p_init.add_argument("--goal", help="Initial project goal")
     p_init.add_argument("--preset", default="software-dev", help="Default workflow preset ID")
     p_init.add_argument("--targets", default=None, help="Target apps: antigravity,codex,deepseek,claude,cursor | all | none")
     p_init.add_argument("--codex-global", action="store_true", help="Also export commands to ~/.codex/prompts/")
-    p_init.add_argument("--self-host", action="store_true", help="Initialize only .iharness/project/ in upstream repo without duplicating common/")
+    p_init.add_argument("--self-host", action="store_true", help="Initialize only .iharness/project/ in upstream repo")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing .iharness/")
     p_init.set_defaults(func=cmd_init)
 
-    p_reg = sub.add_parser("register", help="Register iHarness slash commands into coding apps")
+    p_reg = sub.add_parser("register", help="Register /ih-* slash commands into coding apps")
     p_reg.add_argument("--project-root", default=".", help="Project root")
     p_reg.add_argument("--targets", default="antigravity,codex,deepseek", help="Target apps: antigravity,codex,deepseek,claude,cursor | all")
     p_reg.add_argument("--codex-global", action="store_true", help="Also export commands to ~/.codex/prompts/")
@@ -870,6 +1401,82 @@ def build_parser() -> argparse.ArgumentParser:
     p_iadd.add_argument("--project-root", default=".", help="Project root")
     p_iadd.set_defaults(func=cmd_input_add)
 
+    p_load = sub.add_parser("load", help="Load minimal hot context for a ticket")
+    p_load.add_argument("ticket_id", help="Ticket ID or unique prefix")
+    p_load.add_argument("--tail", type=int, default=5, help="Tail entries from latest shard")
+    p_load.add_argument("--project-root", default=".", help="Project root")
+    p_load.set_defaults(func=cmd_load)
+
+    p_search = sub.add_parser("search", help="Zero-token code-level search across hot & cold tickets")
+    p_search.add_argument("query", help="Keyword or regex pattern")
+    p_search.add_argument("--tag", help="Filter by tag")
+    p_search.add_argument("--workflow", help="Filter by workflow")
+    p_search.add_argument("--since", help="Filter tickets since YYMMDD")
+    p_search.add_argument("--scope", default="all", choices=["hot", "cold", "all"])
+    p_search.add_argument("--limit", type=int, default=20, help="Max matches to print")
+    p_search.add_argument("--project-root", default=".", help="Project root")
+    p_search.set_defaults(func=cmd_search)
+
+    p_compact = sub.add_parser("compact", help="Compress closed ticket shards into archive.jsonl.gz")
+    p_compact.add_argument("--older-than", type=int, default=30, help="Compact tickets closed more than N days ago")
+    p_compact.add_argument("--ticket-id", help="Compact a specific closed ticket immediately")
+    p_compact.add_argument("--dry-run", action="store_true", help="Preview compaction targets")
+    p_compact.add_argument("--project-root", default=".", help="Project root")
+    p_compact.set_defaults(func=cmd_compact)
+
+    p_wt = sub.add_parser("wt", help="Worktree lifecycle integrated with Tickets & Diff-Gate")
+    wt_sub = p_wt.add_subparsers(dest="wt_cmd", required=True)
+    p_wnew = wt_sub.add_parser("new", help="Create sibling worktree and linked ticket")
+    p_wnew.add_argument("branch", help="New branch name")
+    p_wnew.add_argument("--path", help="Custom worktree path")
+    p_wnew.add_argument("--title", help="Ticket title")
+    p_wnew.add_argument("--workflow", help="Workflow preset ID")
+    p_wnew.add_argument("--goal", help="Ticket goal")
+    p_wnew.add_argument("--parent", help="Parent ticket ID")
+    p_wnew.add_argument("--copy-env", action="store_true", help="Copy .env/.env.local if present")
+    p_wnew.add_argument("--no-ticket", action="store_true", help="Skip auto ticket creation")
+    p_wnew.add_argument("--project-root", default=".", help="Project root")
+    p_wnew.set_defaults(func=cmd_wt_new)
+
+    p_wcmt = wt_sub.add_parser("commit", help="Stage and commit inside current worktree")
+    p_wcmt.add_argument("-m", "--message", required=True, help="Commit message")
+    p_wcmt.add_argument("--project-root", default=".", help="Project root")
+    p_wcmt.set_defaults(func=cmd_wt_commit)
+
+    p_wmrg = wt_sub.add_parser("merge", help="Check Diff-Gate and merge current worktree into target branch")
+    p_wmrg.add_argument("--into", default="main", help="Target branch")
+    p_wmrg.add_argument("--close", help="Optional ticket ID to close before merge")
+    p_wmrg.add_argument("--summary", help="Closing summary when --close is set")
+    p_wmrg.add_argument("--project-root", default=".", help="Project root")
+    p_wmrg.set_defaults(func=cmd_wt_merge)
+
+    p_wdrp = wt_sub.add_parser("drop", help="Remove merged/abandoned worktree and branch")
+    p_wdrp.add_argument("target", help="Worktree branch or path")
+    p_wdrp.add_argument("--force", action="store_true", help="Force removal")
+    p_wdrp.add_argument("--project-root", default=".", help="Project root")
+    p_wdrp.set_defaults(func=cmd_wt_drop)
+
+    p_ops = sub.add_parser("ops", help="Run project engineering action from project-ops.yaml")
+    p_ops.add_argument("action", help="Action name (e.g. install, preview, build, test, deploy, db_backup, list)")
+    p_ops.add_argument("--confirm", action="store_true", help="Confirm high-risk operations")
+    p_ops.add_argument("--project-root", default=".", help="Project root")
+    p_ops.set_defaults(func=cmd_ops)
+
+    p_retro = sub.add_parser("retro", help="Manage Bad Case retrospectives")
+    r_sub = p_retro.add_subparsers(dest="retro_cmd", required=True)
+    p_radd = r_sub.add_parser("add", help="Record a Bad Case retrospective")
+    p_radd.add_argument("ticket_id", help="Ticket ID or prefix")
+    p_radd.add_argument("--gap", required=True, help="Core gap (goal vs actual)")
+    p_radd.add_argument("--cause", required=True, help="Suspected root cause")
+    p_radd.add_argument("--stage", help="Stage where gap occurred")
+    p_radd.add_argument("--suggestion", help="Optional improvement suggestion")
+    p_radd.add_argument("--project-root", default=".", help="Project root")
+    p_radd.set_defaults(func=cmd_retro_add)
+
+    p_rlist = r_sub.add_parser("list", help="List Bad Cases and check threshold")
+    p_rlist.add_argument("--project-root", default=".", help="Project root")
+    p_rlist.set_defaults(func=cmd_retro_list)
+
     p_status = sub.add_parser("status", help="Scan worktrees and rebuild index/dashboard")
     p_status.add_argument("--project-root", default=".", help="Project root")
     p_status.add_argument("--json", action="store_true", help="Output JSON")
@@ -883,7 +1490,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_close.add_argument("--project-root", default=".", help="Project root")
     p_close.set_defaults(func=cmd_close)
 
-    p_prom = sub.add_parser("promote-diff", help="Inspect .iharness/ diff for Common/Project promotion")
+    p_prom = sub.add_parser("promote-diff", help="Inspect rule/workflow changes for Common/Project promotion")
     p_prom.add_argument("--project-root", default=".", help="Project root")
     p_prom.set_defaults(func=cmd_promote_diff)
 

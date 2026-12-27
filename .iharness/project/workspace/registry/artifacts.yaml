@@ -22,12 +22,12 @@ artifacts:
     sources: [INP-001..INP-008]
     updated_at: 2026-12-19T21:47:00+08:00
   - id: ART-003
-    title: iHarness v0.1 P0 待审核文档总包（中英文双语）
+    title: iHarness P0 评审总包与 v0.2 修订记录（中英文双语）
     workflow: software-dev
     stage: 1-spec
     path: docs/reviews/2026-12-20-p0-review-pack.zh.md
-    version: v0.1
-    status: draft
+    version: v0.2
+    status: active
     ticket_id: T-261220-1201-mtjc-p0-review-v1-0
-    sources: [INP-001..INP-008]
-    updated_at: 2026-12-20T10:25:00+08:00
+    sources: [INP-001, CMT-002..CMT-024]
+    updated_at: 2026-12-27T13:22:00+08:00
